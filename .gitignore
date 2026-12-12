@@ -1,0 +1,7 @@
+# The ticket data and case materials are not shared
+*.xlsx
+*.csv
+.Rproj.user/
+.Rhistory
+*_files/
+.quarto/

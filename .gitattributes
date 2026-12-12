@@ -1,0 +1,4 @@
+# Show the repository as R on GitHub: rendered output and helper files are not counted
+*.html linguist-generated
+*.qmd linguist-language=R linguist-detectable
+*.lua linguist-vendored

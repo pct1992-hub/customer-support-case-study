@@ -1,0 +1,1805 @@
+---
+title: "Customer Support Operations Case Study: Notes and Analysis"
+author:
+  - name: "Peter Thompson"
+date: 2026-12-08
+date-format: long
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-summary: "Show code"
+    format-links: false
+  typst:
+    toc: true
+    toc-depth: 2
+    papersize: us-letter
+    margin:
+      x: 0.8in
+      y: 0.9in
+    fontsize: 10pt
+    fig-width: 6.5
+    fig-dpi: 200
+    filters:
+      - table-format.lua
+    include-in-header:
+      - text: |
+          #show link: it => if type(it.dest) == str or type(it.dest) == label { underline(text(fill: rgb("#1f5fbf"), it)) } else { it }
+          #show table: set text(size: 7.5pt, hyphenate: false)
+          #set table(inset: (x: 4pt, y: 5pt))
+execute:
+  echo: true
+  warning: false
+  message: false
+fig-width: 7
+fig-height: 4
+---
+
+*This document is an R Quarto document. It contains the code used to generate all visuals used in support of my analysis, as well as the necessary data transformations and exploration. Such a document allows the work to be fact-checked and reproducible at scale by any interested party.*
+
+# Setup
+
+```{r}
+#| label: packages
+needed <- c("tidyverse", "readxl", "knitr", "scales")
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing) > 0) {
+  stop("Install these packages first: install.packages(c(",
+       paste0('"', missing, '"', collapse = ", "), "))")
+}
+
+library(tidyverse)  # dplyr, tidyr, ggplot2, stringr, forcats, lubridate
+library(readxl)
+library(knitr)
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(),
+          plot.title.position = "plot",
+          plot.caption = element_text(colour = "#666666", hjust = 0),
+          legend.position = "top",
+          legend.justification = "left")
+)
+
+col_main    <- "#257de0"
+col_status  <- c(Connected = "#257de0", Abandoned = "#f47230")
+col_outcome <- c("Connected call" = "#257de0", "Abandoned call" = "#f47230", "Email" = "#00b894")
+
+# 95% Wilson interval for a proportion (better than +/- 1.96 SE for small n)
+wilson <- function(x, n, z = 1.96) {
+  p <- x / n
+  centre <- (p + z^2 / (2 * n)) / (1 + z^2 / n)
+  half   <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2)) / (1 + z^2 / n)
+  tibble(ci_lo = centre - half, ci_hi = centre + half)
+}
+
+pct <- scales::label_percent(accuracy = 1)
+
+# Uses ggrepel to keep point labels apart if it's installed (install.packages("ggrepel"))
+label_layer <- function(...) {
+  if (requireNamespace("ggrepel", quietly = TRUE)) ggrepel::geom_text_repel(..., seed = 1)
+  else geom_text(..., vjust = -1)
+}
+options(knitr.kable.NA = "")
+```
+
+```{r}
+#| label: load-data
+# Source data: one month of inbound tickets (xlsx, sheet "Inbound Tickets").
+# The data and case materials are not included in this repository.
+data_file <- "inbound_tickets.xlsx"
+raw <- read_excel(data_file, sheet = "Inbound Tickets")
+
+# Timestamps come from the original "Date" text column ("09/15/24 03:34:08 PST").
+# They are read as Pacific local time (the "PST" label is kept as wall-clock time).
+parse_created <- function(x) {
+  if (inherits(x, "POSIXct")) return(force_tz(x, "America/Los_Angeles"))
+  mdy_hms(str_remove(x, "\\s*PST$"), tz = "America/Los_Angeles")
+}
+
+tickets <- raw |>
+  select(
+    ticket_id     = `Ticket ID`,
+    account_id    = `Customer Account ID`,
+    created_raw   = `Date`,
+    agent         = `Agent Name`,
+    team          = `Agent Team`,
+    channel       = `Channel`,
+    queue_s       = `[if phone] Time in phone queue (seconds)`,
+    call_status   = `[if phone] Call status`,
+    first_reply_s = `[if email] First reply time (seconds)`,
+    handle_s      = `Ticket Handling Time (seconds)`,
+    ticket_type   = `Ticket Type`,
+    csat          = `Satisfaction Rating`,
+    qa            = `QA Score`
+  ) |>
+  filter(!is.na(ticket_id)) |>
+  mutate(
+    account_id = as.character(account_id),
+    created    = parse_created(created_raw),
+    day        = as_date(created),
+    hour       = hour(created),
+    weekday    = wday(created, label = TRUE, week_start = 1),
+    half       = if_else(day < as_date("2024-09-30"), "Sep 15-29", "Sep 30-Oct 15"),
+    answered   = channel == "Email" | call_status %in% "Connected",
+    outcome    = case_when(channel == "Email"          ~ "Email",
+                           call_status == "Connected"  ~ "Connected call",
+                           call_status == "Abandoned"  ~ "Abandoned call"),
+    survey_offered = csat %in% c("Satisfied", "Unsatisfied", "Offered"),
+    survey_replied = csat %in% c("Satisfied", "Unsatisfied"),
+    satisfied      = if_else(survey_replied, csat == "Satisfied", NA)
+  ) |>
+  select(-created_raw)
+
+# Tickets that have a call recording or email
+log_ids <- c("gbj635", "idj419", "ihn138", "ktn946", "ndn360",
+             "nef439", "rsu659", "uva472", "xdf177", "yxf337")
+```
+
+## Data Checks
+
+```{r}
+#| label: data-checks
+tibble(
+  check = c("Rows", "Unique ticket IDs", "Accounts", "Agents",
+            "First ticket", "Last ticket", "Rows with unparsed timestamps"),
+  value = c(nrow(tickets), n_distinct(tickets$ticket_id),
+            n_distinct(tickets$account_id), n_distinct(tickets$agent),
+            format(min(tickets$created, na.rm = TRUE), "%b %d %Y %H:%M"),
+            format(max(tickets$created, na.rm = TRUE), "%b %d %Y %H:%M"),
+            sum(is.na(tickets$created)))
+) |>
+  kable()
+
+# Which fields are filled in for each kind of contact
+tickets |>
+  group_by(outcome) |>
+  summarise(rows = n(),
+            across(c(queue_s, first_reply_s, handle_s, ticket_type, csat, qa),
+                   ~ sum(!is.na(.x)))) |>
+  kable(caption = "Non-Missing Values by Outcome")
+
+tickets |> count(csat = replace_na(csat, "(blank: abandoned call)")) |>
+  kable(caption = "Satisfaction Rating Values")
+```
+
+*The circumstances under which a CSAT is offered are unknown. If it is at the agent's discretion, that would naturally lead to increased response bias. CSAT surveys have several pervasive bias issues, including extreme response bias, non-response bias, and policy vs. experience confusion.*
+
+## Key Numbers
+
+```{r}
+#| label: key-numbers
+k <- list(
+  n_tickets        = nrow(tickets),
+  n_calls          = sum(tickets$channel == "Phone"),
+  n_emails         = sum(tickets$channel == "Email"),
+  n_answered       = sum(tickets$answered),
+  n_abandoned      = sum(tickets$call_status %in% "Abandoned"),
+  abandon_rate     = mean(tickets$call_status[tickets$channel == "Phone"] == "Abandoned"),
+  n_accounts       = n_distinct(tickets$account_id),
+  n_survey_offered = sum(tickets$survey_offered),
+  n_survey_replies = sum(tickets$survey_replied),
+  n_qa_scored      = sum(!is.na(tickets$qa))
+)
+
+tibble(measure = names(k),
+       value   = map_chr(k, \(v) if (v > 0 && v < 1) scales::percent(v, 0.1) else scales::comma(v))) |>
+  kable()
+```
+
+## Tickets with a Call or Email
+
+```{r}
+#| label: logged-tickets
+tickets |>
+  filter(ticket_id %in% log_ids) |>
+  arrange(created) |>
+  transmute(ticket_id, when = format(created, "%a %b %d %H:%M"), agent, team,
+            channel, account_id, ticket_type, csat, qa,
+            handle_min = round(handle_s / 60, 1)) |>
+  kable()
+```
+
+
+# 1. Biggest Customer Pain Point
+
+*There are a few potential avenues to evaluate the biggest customer pain point. To begin, we must make two acknowledgements. First, the data we have access to is the source of our pain-point nomenclature, classified by "Ticket Type." However, one acutely important pain point is unclassified by the Ticket Type taxonomy: an unanswered customer call. Our second acknowledgement is that, before our analysis, "biggest" is ambiguous and undefined. We must settle on a definition of what "biggest" means, as it has more than one possible interpretation. For example: frequency of occurrence (number of times the account has encountered the same issue), degree of customer dissatisfaction (the degree to which it annoys the customer), loss of revenue for the customer/guest retention due to the incident (not something for which we have data, but reservation errors can cost restaurants repeat business, and customer acquisition cost is high relative to margins [from my industry experience]; customer retention is therefore important as it is always cheaper to keep a customer than acquire a new one: <https://www.masterestaurant.com/pdf/restaurant-acquisition-barometer-2026.pdf>), customer retention (will this issue cause the customer to stop using the company’s product?), and broader reputational implications (ability to pitch to new users). Working within the constraints of our data, I have decided to define the biggest pain point as including all of the following characteristics: it must be frequently occurring, present clear operational challenges (risks such as guest dissatisfaction or loss of revenue due to errors), and fundamentally fail to provide the value proposition outlined in the case prompt.*
+
+## Ticket Types
+
+```{r}
+#| label: type-counts
+#| fig-height: 4.5
+type_counts <- tickets |>
+  filter(answered) |>
+  count(ticket_type, sort = TRUE) |>
+  mutate(share = n / sum(n))
+
+ggplot(type_counts, aes(n, fct_reorder(ticket_type, n))) +
+  geom_col(fill = col_main, width = 0.7) +
+  geom_text(aes(label = paste0(n, " (", pct(share), ")")),
+            hjust = -0.1, size = 3.2, colour = "#191919") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Answered Tickets by Type", x = "Answered Tickets", y = NULL,
+       caption = "Type is picked by the agent after handling. Abandoned calls have no type.")
+```
+
+*It would be easy to jump into the data as is and view answered tickets by type. One could thus conclude that the most frequently occurring ticket type is a Performance/Speed Issue. If we had not endeavored to predefine and contextualize what the biggest pain point means, it would be easy to end our analysis here. It is worth noting that, if that were indeed the biggest customer pain point, there would be little we could do to effect change given the constraint of not changing the product. However, there is some nuance hidden that will be further explored in detail.*
+
+## Grouping Types by Operational Effect
+
+*When evaluating ticket types, something becomes clear, especially for those with insider experience in the restaurant industry. Overbooking/Double-Booking, Missing/Incorrect Reservations, and Waitlist Management Glitch ticket types not only create the same operational impact for customers but also strike at the core of the value proposition outlined in the case prompt: making the restaurant operator's life easier. I will treat these ticket types as an aggregate group, called “Reservation Group,” because of their overlapping characteristics. If one rejects my supposition that Overbooking/Double-Booking and Missing/Incorrect Reservations deserve to be aggregated, as individual ticket types, they still occur nearly as commonly, 76 and 75 times respectively, as Performance, the most commonly occurring non-aggregate ticket type, at 84 occurrences. The aggregation alone is not what tips the scales.*
+
+```{r}
+#| label: grouping
+# Types grouped by shared operational effect. Every other type stands alone.
+group_types <- c("Overbooking / Double-Booking",
+                 "Missing / Incorrect Reservations",
+                 "Waitlist Management Glitch")
+group_label <- "Reservation Group"   # rename to your own label
+
+# Used by the trend chart and the rubric below
+pain_groups <- tibble(ticket_type = sort(unique(na.omit(tickets$ticket_type)))) |>
+  mutate(candidate = if_else(ticket_type %in% group_types, group_label, ticket_type))
+
+answered_tix <- tickets |> filter(answered)
+group_n <- sum(answered_tix$ticket_type %in% group_types)
+
+summ <- function(d) {
+  d |> summarise(tickets  = n(),
+                 accounts = n_distinct(account_id),
+                 replies  = sum(survey_replied),
+                 unsatisfied_share = sum(survey_replied & !satisfied, na.rm = TRUE) / sum(survey_replied),
+                 handling_hours    = sum(handle_s, na.rm = TRUE) / 3600)
+}
+
+# Used by the later by-type sections: adds the group's tickets a second time as one
+# combined row, so each breakdown shows the group next to the individual types.
+with_group <- function(d) {
+  bind_rows(d, d |> filter(ticket_type %in% group_types) |> mutate(ticket_type = group_label))
+}
+
+# Colours and table marks for those rows: the combined group, the types inside it, every other type
+role_levels <- c(group_label, paste("Types in the", group_label), "Other types")
+role_cols   <- setNames(c("#f47230", "#a6a6a6", "#257de0"), role_levels)
+type_role <- function(x) {
+  factor(case_when(x == group_label    ~ role_levels[1],
+                   x %in% group_types  ~ role_levels[2],
+                   .default            = role_levels[3]),
+         levels = role_levels)
+}
+group_mark <- function(x) case_when(x == group_label   ~ "Combined",
+                                    x %in% group_types ~ "In group",
+                                    .default           = "")
+```
+
+```{r}
+#| label: grouping-breakdown
+# Group total, then the types inside it
+bind_rows(
+  answered_tix |> filter(ticket_type %in% group_types) |> summ() |>
+    mutate(row = paste0(group_label, " (total)")),
+  answered_tix |> filter(ticket_type %in% group_types) |>
+    group_by(row = paste0("of which: ", ticket_type)) |> summ() |>
+    arrange(desc(tickets))
+) |>
+  transmute(row, tickets,
+            share_of_answered = pct(tickets / nrow(answered_tix)),
+            share_of_group    = pct(tickets / group_n),
+            accounts, replies,
+            unsatisfied_share = pct(unsatisfied_share),
+            handling_hours    = round(handling_hours, 1)) |>
+  kable(caption = "Accounts in the group total are counted once, so they don't sum from the types. Treat rates on very few replies with care.")
+```
+
+```{r}
+#| label: grouping-chart
+#| fig-height: 4.5
+part_cols <- c(setNames(c("#257de0", "#f47230", "#00b894"), group_types),
+               "Other types" = "#c4c4c4")
+
+grouped_counts <- answered_tix |>
+  mutate(candidate = if_else(ticket_type %in% group_types, group_label, ticket_type),
+         part      = factor(if_else(ticket_type %in% group_types, ticket_type, "Other types"),
+                            levels = names(part_cols))) |>
+  count(candidate, part)
+
+grouped_totals <- grouped_counts |>
+  group_by(candidate) |>
+  summarise(n = sum(n)) |>
+  mutate(label = paste0(n, " (", pct(n / sum(n)), ")"))
+
+ggplot(grouped_counts, aes(n, fct_reorder(candidate, n, .fun = sum))) +
+  geom_col(aes(fill = part), width = 0.7, colour = "white", linewidth = 0.4,
+           position = position_stack(reverse = TRUE)) +
+  geom_text(data = grouped_totals, aes(label = label), hjust = -0.1, size = 3.2, colour = "#191919") +
+  scale_fill_manual(values = part_cols, breaks = group_types) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.22))) +
+  guides(fill = guide_legend(ncol = 2)) +
+  labs(title = paste0("Answered Tickets, with the ", group_label, " Broken Out"),
+       x = "Answered Tickets", y = NULL, fill = NULL)
+```
+
+```{r}
+#| label: grouping-ranks
+answered_tix |>
+  left_join(pain_groups, by = "ticket_type") |>
+  count(candidate, name = "tickets", sort = TRUE) |>
+  mutate(rank = min_rank(desc(tickets)),
+         share_of_answered = pct(tickets / sum(tickets))) |>
+  select(rank, candidate, tickets, share_of_answered) |>
+  kable(caption = "Candidates Ranked by Answered Tickets")
+```
+
+*Revisiting the share of answered tickets now, with our aggregate category, paints a much more compelling picture.*
+
+```{r}
+#| label: grouping-weekday
+#| fig-height: 4.5
+# Average Reservation Group tickets per calendar day, for each day of the week.
+# Each weekday's count is divided by how many of that weekday fall in the data range.
+weekday_days <- tibble(day = seq(min(tickets$day), max(tickets$day), by = "day")) |>
+  mutate(weekday = wday(day, label = TRUE, week_start = 1)) |>
+  count(weekday, name = "days")
+
+group_weekday <- answered_tix |>
+  filter(ticket_type %in% group_types) |>
+  mutate(ticket_type = factor(ticket_type, levels = group_types)) |>
+  count(weekday, ticket_type) |>
+  complete(weekday, ticket_type, fill = list(n = 0)) |>
+  left_join(weekday_days, by = "weekday") |>
+  mutate(per_day = n / days)
+
+weekday_totals <- group_weekday |>
+  group_by(weekday, days) |>
+  summarise(tickets = sum(n), per_day = sum(per_day), .groups = "drop")
+
+overall_per_day <- sum(weekday_totals$tickets) / sum(weekday_totals$days)
+
+ggplot(group_weekday, aes(weekday, per_day)) +
+  geom_col(aes(fill = ticket_type), width = 0.7, colour = "white", linewidth = 0.4,
+           position = position_stack(reverse = TRUE)) +
+  geom_hline(yintercept = overall_per_day, linetype = "dashed", colour = "#9c9c9c") +
+  geom_text(data = weekday_totals, aes(label = sprintf("%.1f", per_day)),
+            vjust = -0.5, size = 3.2, colour = "#191919") +
+  scale_fill_manual(values = part_cols[group_types]) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  guides(fill = guide_legend(ncol = 2)) +
+  labs(title = paste0(group_label, " Tickets per Day, by Day of the Week"),
+       subtitle = sprintf("Bar = average tickets per day; dashed line = average across all days (%.1f)",
+                          overall_per_day),
+       x = NULL, y = "Tickets per Day", fill = NULL,
+       caption = paste0("Answered tickets, Pacific time. Days of each weekday in the data: ",
+                        paste(weekday_days$weekday, weekday_days$days, collapse = ", "), "."))
+
+weekday_totals |>
+  mutate(vs_average = pct(per_day / overall_per_day - 1),
+         per_day = round(per_day, 1)) |>
+  rename(day_of_week = weekday, days_in_data = days) |>
+  kable(caption = paste0(group_label, " Tickets by Day of the Week"))
+```
+
+```{r}
+#| label: types-weekday
+#| fig-height: 9
+# Same method for every answered ticket type: the Reservation Group combined, its three
+# types on their own, and every other type. Each panel has its own y scale.
+type_weekday <- answered_tix |>
+  filter(!is.na(ticket_type)) |>
+  with_group() |>
+  count(ticket_type, weekday) |>
+  complete(ticket_type, weekday, fill = list(n = 0)) |>
+  left_join(weekday_days, by = "weekday") |>
+  mutate(per_day = n / days)
+
+type_weekday_totals <- type_weekday |>
+  group_by(ticket_type) |>
+  summarise(tickets = sum(n), avg_per_day = sum(n) / sum(days), .groups = "drop") |>
+  mutate(role = type_role(ticket_type)) |>
+  arrange(role, desc(tickets)) |>
+  mutate(panel = factor(paste0(ticket_type, "\n(n = ", tickets, ")"),
+                        levels = paste0(ticket_type, "\n(n = ", tickets, ")")))
+
+type_weekday <- type_weekday |>
+  left_join(select(type_weekday_totals, ticket_type, role, panel), by = "ticket_type")
+
+ggplot(type_weekday, aes(weekday, per_day)) +
+  geom_col(aes(fill = role), width = 0.7) +
+  geom_hline(data = type_weekday_totals, aes(yintercept = avg_per_day),
+             linetype = "dashed", colour = "#666666") +
+  facet_wrap(~ panel, ncol = 3, scales = "free_y") +
+  scale_fill_manual(values = role_cols) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  theme(axis.text.x = element_text(size = 7.5), strip.text = element_text(size = 8.5)) +
+  labs(title = "Answered Tickets per Day, by Day of the Week and Type",
+       subtitle = "Bar = average tickets per day; dashed line = that type's average across all days",
+       x = NULL, y = "Tickets per Day", fill = NULL,
+       caption = paste0("Each panel has its own y scale. Types with few tickets mostly show noise.\n",
+                        "The ", group_label, " panel combines its three types, which also have their own panels."))
+
+# Does each type's weekday spread differ from chance? Chi-square goodness of fit against
+# the number of each weekday in the data (simulated p-value, since counts are small).
+set.seed(1)
+weekday_test <- type_weekday |>
+  arrange(weekday) |>
+  group_by(ticket_type) |>
+  summarise(weekday_p = chisq.test(n, p = days / sum(days),
+                                   simulate.p.value = TRUE, B = 10000)$p.value)
+
+type_weekday |>
+  select(ticket_type, weekday, per_day) |>
+  pivot_wider(names_from = weekday, values_from = per_day) |>
+  left_join(type_weekday_totals |> select(ticket_type, tickets, avg_per_day, role),
+            by = "ticket_type") |>
+  left_join(weekday_test, by = "ticket_type") |>
+  arrange(role, desc(tickets)) |>
+  mutate(group = group_mark(ticket_type),
+         across(c(Mon:Sun, avg_per_day), \(x) round(x, 2)),
+         weekday_p = signif(weekday_p, 2)) |>
+  select(ticket_type, group, Mon:Sun, avg_per_day, tickets, weekday_p) |>
+  kable(caption = paste0("Answered tickets per day by day of the week. weekday_p: chance of a weekday ",
+                         "spread at least this uneven if the type had no weekday pattern."))
+```
+
+### Notes on Day-of-the-Week Patterns
+
+*I believed day-of-the-week patterns merited a brief investigation. Because restaurant demand spikes over the weekend (<https://www.cnbc.com/2024/05/19/the-lunch-rush-is-dead-as-americans-live-for-the-weekend.html>), if a particular ticket type were overrepresented during the industry's most business-critical hours of operation, there could be an argument that it would increase the impact on the customer. However, there is a notable limitation before exploring the data. The date of contact does not imply the date of the error, so it cannot be ascertained from the data. Regardless, the data does not confirm any weekday pattern significantly different from random chance. Finally, I thought it would be an interesting benchmark of the company’s value proposition, had a discernable pattern existed. It would be worth further exploration, with access to the data for the dates on which the issues occurred.*
+
+## Grouping Types, including Unanswered Calls
+
+*However, we would be ignoring a key piece of evidence we have encountered if we were to leave our analysis here. In one of the provided emails, a customer recounts their extreme frustration after calling multiple times, four times per the logs, with all four calls being abandoned. This is anecdotal evidence that unanswered tickets merit consideration. Of 500 total contacts, 136 were unanswered calls. Therefore, unanswered calls must be included in the comparison.*
+
+```{r}
+#| label: grouping-unanswered
+unanswered_label <- "Unanswered Calls"   # rename if you like
+
+# Every contact: answered tickets by type (with the group), plus abandoned calls
+all_contacts <- tickets |>
+  mutate(candidate = case_when(call_status %in% "Abandoned" ~ unanswered_label,
+                               ticket_type %in% group_types ~ group_label,
+                               .default = ticket_type))
+n_contacts <- nrow(all_contacts)
+```
+
+```{r}
+#| label: grouping-unanswered-breakdown
+bind_rows(
+  all_contacts |> filter(ticket_type %in% group_types) |> summ() |>
+    mutate(row = paste0(group_label, " (total)")),
+  all_contacts |> filter(ticket_type %in% group_types) |>
+    group_by(row = paste0("of which: ", ticket_type)) |> summ() |>
+    arrange(desc(tickets)),
+  all_contacts |> filter(candidate == unanswered_label) |>
+    summarise(row = unanswered_label, tickets = n(), accounts = n_distinct(account_id))
+) |>
+  transmute(row, contacts = tickets,
+            share_of_all_contacts = pct(tickets / n_contacts),
+            share_of_group = if_else(row == unanswered_label, NA, pct(tickets / group_n)),
+            accounts, replies,
+            unsatisfied_share = pct(unsatisfied_share),
+            handling_hours    = round(handling_hours, 1)) |>
+  kable(caption = "Shares are of all contacts (answered tickets plus unanswered calls). Unanswered calls have no ticket type, survey or handling time.")
+```
+
+```{r}
+#| label: grouping-unanswered-chart
+#| fig-height: 4.8
+part_cols_all <- c(part_cols[group_types],
+                   setNames("#7f7f7f", unanswered_label),
+                   "Other types" = "#c4c4c4")
+
+all_counts <- all_contacts |>
+  mutate(part = factor(case_when(candidate == unanswered_label ~ unanswered_label,
+                                 ticket_type %in% group_types  ~ ticket_type,
+                                 .default = "Other types"),
+                       levels = names(part_cols_all))) |>
+  count(candidate, part)
+
+all_totals <- all_counts |>
+  group_by(candidate) |>
+  summarise(n = sum(n)) |>
+  mutate(label = paste0(n, " (", pct(n / sum(n)), ")"))
+
+ggplot(all_counts, aes(n, fct_reorder(candidate, n, .fun = sum))) +
+  geom_col(aes(fill = part), width = 0.7, colour = "white", linewidth = 0.4,
+           position = position_stack(reverse = TRUE)) +
+  geom_text(data = all_totals, aes(label = label), hjust = -0.1, size = 3.2, colour = "#191919") +
+  scale_fill_manual(values = part_cols_all, breaks = group_types) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.22))) +
+  guides(fill = guide_legend(ncol = 2)) +
+  labs(title = paste0("All Contacts, with the ", group_label, " Broken Out"),
+       x = "Contacts (Answered Tickets plus Unanswered Calls)", y = NULL, fill = NULL,
+       caption = "Unanswered calls = abandoned phone calls.")
+```
+
+```{r}
+#| label: grouping-unanswered-ranks
+all_contacts |>
+  count(candidate, name = "contacts", sort = TRUE) |>
+  mutate(rank = min_rank(desc(contacts)),
+         share_of_all_contacts = pct(contacts / sum(contacts))) |>
+  select(rank, candidate, contacts, share_of_all_contacts) |>
+  kable(caption = "Candidates Ranked by Contacts, Unanswered Calls Included")
+```
+
+*Naturally, the addition of 136 data points increases our population size, n. As expected, our aggregate group falls as a percentage of the total population; however, it is still the single largest constituent. Unanswered calls are a channel problem. They cut across all ticket types, so some likely stem from the same overbooking issues. This will be explored in greater depth further in the report.*
+
+## Change over the Month
+
+```{r}
+#| label: type-trend
+all_days <- tibble(day = seq(min(tickets$day), max(tickets$day), by = "day")) |>
+  mutate(half = if_else(day < as_date("2024-09-30"), "Sep 15-29", "Sep 30-Oct 15")) |>
+  count(half, name = "days")
+
+tickets |>
+  filter(answered) |>
+  with_group() |>
+  bind_rows(tickets |> filter(call_status %in% "Abandoned") |>
+              mutate(ticket_type = unanswered_label)) |>
+  count(ticket_type, half) |>
+  left_join(all_days, by = "half") |>
+  mutate(per_day = n / days) |>
+  select(ticket_type, half, per_day) |>
+  pivot_wider(names_from = half, values_from = per_day, values_fill = 0) |>
+  mutate(change = `Sep 30-Oct 15` / `Sep 15-29` - 1,
+         group  = group_mark(ticket_type)) |>
+  relocate(group, .after = ticket_type) |>
+  arrange(desc(`Sep 30-Oct 15`)) |>
+  mutate(across(starts_with("Sep"), \(x) round(x, 2)), change = pct(change)) |>
+  kable(caption = paste0("Answered tickets and unanswered calls per day, first vs. second half of the period. ",
+                         "The ", group_label, " row combines its three types, which are also listed on their own."))
+```
+
+```{r}
+#| label: type-over-time
+#| fig-height: 7.5
+# Uses the grouping set in the grouping chunk (group_types).
+min_share <- 0.05   # types or groups under this share of answered tickets go into "Other"
+
+over_time <- answered_tix |>
+  left_join(pain_groups, by = "ticket_type") |>
+  mutate(candidate = coalesce(candidate, ticket_type))
+
+keep <- over_time |>
+  count(candidate, sort = TRUE) |>
+  filter(n / sum(n) >= min_share) |>
+  pull(candidate)
+
+over_time <- over_time |>
+  mutate(series = factor(if_else(candidate %in% keep, candidate, "Other"),
+                         levels = c(keep, "Other")))
+
+all_dates <- seq(min(tickets$day), max(tickets$day), by = "day")
+
+daily <- over_time |>
+  count(series, day) |>
+  complete(series, day = all_dates, fill = list(n = 0))
+
+weekly <- daily |>
+  mutate(week = floor_date(day, "week", week_start = 7)) |>
+  group_by(series, week) |>
+  summarise(per_day = mean(n), days = n(),
+            start = min(day), end = max(day) + 1, .groups = "drop")
+
+last_week_days <- weekly$days[weekly$week == max(weekly$week)][1]
+
+ggplot() +
+  geom_col(data = daily, aes(day + 0.5, n), fill = "#d9d9d9", width = 0.85) +
+  geom_segment(data = weekly, aes(x = start, xend = end, y = per_day, yend = per_day),
+               colour = col_main, linewidth = 1.2) +
+  facet_wrap(~ series, ncol = 1) +
+  scale_x_date(breaks = sort(unique(weekly$week)), date_labels = "%b %d") +
+  labs(title = "Answered Tickets over Time, by Type",
+       subtitle = "Grey bars = tickets each day; blue line = average per day for each week (weeks start Sunday)",
+       x = NULL, y = "Tickets per Day",
+       caption = paste0("The last week has only ", last_week_days, " days. Types under ",
+                        pct(min_share), " of answered tickets are grouped as Other."))
+```
+
+*There is a notable rise in daily tickets in the Performance/Speed Issue category from 1.87 to 3.5 across the two halves of the month; however, it stays below the Reservation Group. A potential cause may be a software update or cloud infrastructure issues.*
+
+## Satisfaction by Ticket Type
+
+```{r}
+#| label: csat-by-type
+#| fig-height: 4.5
+csat_by_type <- tickets |>
+  filter(survey_replied) |>
+  with_group() |>
+  group_by(ticket_type) |>
+  summarise(replies = n(), satisfied = sum(satisfied)) |>
+  mutate(share_satisfied = satisfied / replies, wilson(satisfied, replies),
+         role = type_role(ticket_type))
+
+ggplot(csat_by_type, aes(share_satisfied, fct_reorder(ticket_type, share_satisfied))) +
+  geom_errorbarh(aes(xmin = ci_lo, xmax = ci_hi), height = 0.25, colour = "#9c9c9c") +
+  geom_point(aes(colour = role), size = 2.8) +
+  geom_text(aes(x = 1, label = paste0("n = ", replies)), hjust = 0, size = 3, colour = "#666666") +
+  scale_colour_manual(values = role_cols) +
+  scale_x_continuous(labels = pct, limits = c(0, 1.12), breaks = seq(0, 1, 0.25)) +
+  labs(title = "Share of Survey Replies That Were Satisfied",
+       subtitle = "Dot = share; line = 95% interval", x = NULL, y = NULL, colour = NULL,
+       caption = paste0("Replies only. \"Offered\" with no reply and \"Not Offered\" are excluded.\n",
+                        "The ", group_label, " row combines its three types."))
+
+# The combined group against all other types together
+csat_split <- tickets |>
+  filter(survey_replied, !is.na(ticket_type)) |>
+  mutate(side = if_else(ticket_type %in% group_types, group_label, "All other types")) |>
+  group_by(side) |>
+  summarise(replies = n(), satisfied = sum(satisfied))
+csat_test <- prop.test(csat_split$satisfied, csat_split$replies)
+
+csat_split |>
+  mutate(satisfied_share = pct(satisfied / replies)) |>
+  kable(caption = sprintf("Satisfied Share, %s vs. All Other Types (2-Sample Test of Proportions: p = %s)",
+                          group_label, signif(csat_test$p.value, 2)))
+```
+
+*There are some key limitations to consider when evaluating CSAT scores. No explanation is given for the criteria for offering it to customers; if agents can choose which customers receive the CSAT, the results are even less reliable. As noted earlier, CSATs are prone to extreme response bias, non-response bias, and confusion between policy and experience. Small response sample sizes for many of the Ticket Types make them less useful for comparison. Naturally, no CSAT can exist for an abandoned call. For example, Marcus had the lowest survey offer rate: 38% of his tickets were not offered (again, it's unknown whether this was the agent’s choice), roughly double the typical rate (around 18%). That includes gbj635, where the customer described it as "a terrible experience." Though dissatisfaction doesn't favor the aggregation, dissatisfaction is roughly even, and the gap isn't meaningful, especially given the established limitations.*
+
+## QA Score by Ticket Type
+
+```{r}
+#| label: qa-by-type
+#| fig-height: 4.5
+qa_by_type <- tickets |>
+  filter(!is.na(qa)) |>
+  with_group() |>
+  group_by(ticket_type) |>
+  summarise(n = n(), qa_mean = mean(qa), sd = sd(qa)) |>
+  mutate(half_width = qt(0.975, n - 1) * sd / sqrt(n),
+         ci_lo = pmax(qa_mean - half_width, 1),   # cut at the ends of the 1-5 scale
+         ci_hi = pmin(qa_mean + half_width, 5),
+         role  = type_role(ticket_type))
+
+overall_qa <- mean(tickets$qa, na.rm = TRUE)
+
+ggplot(qa_by_type, aes(qa_mean, fct_reorder(ticket_type, qa_mean))) +
+  geom_vline(xintercept = overall_qa, linetype = "dashed", colour = "#9c9c9c") +
+  geom_errorbarh(aes(xmin = ci_lo, xmax = ci_hi), height = 0.25, colour = "#9c9c9c") +
+  geom_point(aes(colour = role), size = 2.8) +
+  geom_text(aes(x = 5.3, label = paste0("n = ", n)), hjust = 0, size = 3, colour = "#666666") +
+  scale_colour_manual(values = role_cols) +
+  scale_x_continuous(breaks = 1:5) +
+  coord_cartesian(xlim = c(1, 5.8)) +
+  labs(title = "Mean QA Score by Ticket Type",
+       subtitle = "Dot = mean; line = 95% interval; dashed line = mean across all scored tickets",
+       x = "QA Score (1-5)", y = NULL, colour = NULL,
+       caption = paste0("Scored tickets only. Not every ticket gets a QA score. Intervals are cut at 1 and 5.\n",
+                        "The ", group_label, " row combines its three types."))
+
+# Does QA differ by ticket type at all? Kruskal-Wallis suits a 1-5 score.
+# The same with the group as one candidate, and the group against all other types together.
+qa_scored <- tickets |>
+  filter(!is.na(qa)) |>
+  mutate(candidate = if_else(ticket_type %in% group_types, group_label, ticket_type),
+         side      = if_else(ticket_type %in% group_types, group_label, "All other types"))
+kt  <- kruskal.test(qa ~ ticket_type, data = qa_scored)
+ktg <- kruskal.test(qa ~ factor(candidate), data = qa_scored)
+wt  <- wilcox.test(qa ~ side, data = qa_scored, exact = FALSE)
+tibble(test = c("Kruskal-Wallis: QA score by ticket type",
+                paste0("Kruskal-Wallis: QA score by candidate (", group_label, " as one)"),
+                paste0("Wilcoxon rank-sum: ", group_label, " vs. all other types")),
+       statistic = round(c(unname(kt$statistic), unname(ktg$statistic), unname(wt$statistic)), 2),
+       df = c(unname(kt$parameter), unname(ktg$parameter), NA),
+       p_value = signif(c(kt$p.value, ktg$p.value, wt$p.value), 2)) |>
+  kable()
+
+qa_scored |>
+  group_by(side) |>
+  summarise(scored_tickets = n(), qa_mean = round(mean(qa), 2), qa_median = median(qa)) |>
+  kable(caption = paste0("QA Score, ", group_label, " vs. All Other Types"))
+```
+
+*QA evaluation scores, like CSAT, have major limitations. QA evaluated 65% (235 of 364) of answered tickets, but only 50% to 90% of tickets answered by individual agents were evaluated, so QA is not evaluating all agents equally. It is unclear how QA determines which tickets to evaluate. Agents with fewer scored tickets have more noise in QA averages.*
+
+## QA Score vs. CSAT
+
+```{r}
+#| label: qa-vs-csat-tickets
+#| fig-height: 3.4
+# Tickets that have both a QA score and a survey reply. Agent-level views of the same
+# question are in section 3 (agent-qa-vs-csat and qa-vs-csat-chart).
+both <- tickets |>
+  filter(survey_replied, !is.na(qa)) |>
+  mutate(csat_outcome = factor(if_else(satisfied, "Satisfied", "Unsatisfied"),
+                               levels = c("Satisfied", "Unsatisfied")))
+
+qa_cols <- c("1" = "#d6e6f9", "2" = "#a9cbf2", "3" = "#78acea", "4" = "#4a8fe3", "5" = "#1f5fae")
+
+qa_mix <- both |>
+  count(csat_outcome, qa) |>
+  group_by(csat_outcome) |>
+  mutate(share = n / sum(n)) |>
+  ungroup() |>
+  mutate(qa = factor(qa, levels = 1:5))
+
+qa_means <- both |>
+  group_by(csat_outcome) |>
+  summarise(n = n(), qa_mean = mean(qa)) |>
+  mutate(label = sprintf("Mean QA %.2f\n(n = %d)", qa_mean, n))
+
+ggplot(qa_mix, aes(share, fct_rev(csat_outcome))) +
+  geom_col(aes(fill = qa), width = 0.6, colour = "white", linewidth = 0.4,
+           position = position_stack(reverse = TRUE)) +
+  geom_text(aes(label = pct(share), colour = qa %in% c("4", "5")),
+            position = position_stack(vjust = 0.5, reverse = TRUE), size = 3) +
+  geom_text(data = qa_means, aes(x = 1.03, label = label),
+            hjust = 0, size = 3, colour = "#666666", lineheight = 0.9) +
+  scale_fill_manual(values = qa_cols) +
+  scale_colour_manual(values = c(`FALSE` = "#191919", `TRUE` = "#ffffff"), guide = "none") +
+  scale_x_continuous(labels = pct, breaks = seq(0, 1, 0.25), expand = expansion(mult = c(0, 0))) +
+  coord_cartesian(xlim = c(0, 1.22), clip = "off") +
+  guides(fill = guide_legend(nrow = 1)) +
+  labs(title = "QA Scores on Satisfied and Unsatisfied Tickets",
+       subtitle = "Each bar = all tickets with that survey outcome, split by QA score",
+       x = "Share of Tickets", y = NULL, fill = "QA Score",
+       caption = "Tickets that have both a QA score and a survey reply.")
+
+# Where the two measures disagree: high QA but unsatisfied, or low QA but satisfied
+both |>
+  mutate(qa_band = factor(case_when(qa >= 4 ~ "High QA (4-5)",
+                                    qa <= 2 ~ "Low QA (1-2)",
+                                    .default = "Middle QA (3)"),
+                          levels = c("High QA (4-5)", "Middle QA (3)", "Low QA (1-2)"))) |>
+  count(qa_band, csat_outcome) |>
+  pivot_wider(names_from = csat_outcome, values_from = n, values_fill = 0) |>
+  mutate(tickets = Satisfied + Unsatisfied,
+         satisfied_share = pct(Satisfied / tickets)) |>
+  kable(caption = "QA Band vs. Survey Outcome")
+
+misaligned <- both |>
+  filter(qa != 3) |>
+  summarise(tickets_outside_qa_3      = n(),
+            high_qa_but_unsatisfied   = sum(qa >= 4 & !satisfied),
+            low_qa_but_satisfied      = sum(qa <= 2 & satisfied)) |>
+  mutate(misaligned       = high_qa_but_unsatisfied + low_qa_but_satisfied,
+         misaligned_share = pct(misaligned / tickets_outside_qa_3))
+kable(misaligned, caption = "Tickets Where QA and the Survey Point in Opposite Directions (QA 3 Left Out)")
+
+# Tests: do satisfied tickets get higher QA scores?
+wt_qa  <- wilcox.test(qa ~ csat_outcome, data = both, exact = FALSE)
+cor_qa <- cor.test(both$qa, as.numeric(both$satisfied), method = "spearman", exact = FALSE)
+tibble(test = c("Wilcoxon rank-sum: QA score, satisfied vs. unsatisfied",
+                "Spearman correlation: QA score vs. satisfied (1/0)"),
+       estimate = c(NA, round(unname(cor_qa$estimate), 2)),
+       p_value  = signif(c(wt_qa$p.value, cor_qa$p.value), 2)) |>
+  kable()
+```
+
+```{r}
+#| label: qa-vs-csat-types
+#| fig-height: 5
+# The same question one level up: each ticket type's mean QA score vs. its satisfied share
+type_qa_csat <- tickets |>
+  filter(answered, !is.na(ticket_type)) |>
+  with_group() |>
+  group_by(ticket_type) |>
+  summarise(qa_mean         = mean(qa, na.rm = TRUE),
+            qa_scored       = sum(!is.na(qa)),
+            replies         = sum(survey_replied),
+            satisfied_share = sum(satisfied, na.rm = TRUE) / replies) |>
+  mutate(role = type_role(ticket_type))
+
+ggplot(type_qa_csat, aes(qa_mean, satisfied_share)) +
+  geom_point(aes(colour = role, size = replies)) +
+  label_layer(aes(label = ticket_type), size = 2.8, colour = "#191919") +
+  scale_colour_manual(values = role_cols) +
+  scale_size_area(max_size = 6, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  scale_y_continuous(labels = pct, expand = expansion(mult = 0.1)) +
+  labs(title = "Mean QA Score vs. Satisfied Share, by Ticket Type",
+       x = "Mean QA Score (1-5)", y = "Satisfied Share of Replies", colour = NULL,
+       caption = paste0("Dot size = survey replies; types with few replies are noisy.\n",
+                        "The ", group_label, " dot combines its three types."))
+
+# Rank agreement across the 11 types (the combined group row is left out so its
+# tickets aren't counted twice)
+types_only <- filter(type_qa_csat, ticket_type != group_label)
+cor_types  <- cor.test(types_only$qa_mean, types_only$satisfied_share,
+                       method = "spearman", exact = FALSE)
+
+type_qa_csat |>
+  mutate(group     = group_mark(ticket_type),
+         qa_rank   = if_else(ticket_type == group_label, NA, min_rank(desc(if_else(ticket_type == group_label, NA, qa_mean)))),
+         csat_rank = if_else(ticket_type == group_label, NA, min_rank(desc(if_else(ticket_type == group_label, NA, satisfied_share)))),
+         rank_gap  = abs(qa_rank - csat_rank),
+         qa_mean   = round(qa_mean, 2),
+         satisfied_share = pct(satisfied_share)) |>
+  arrange(desc(replies)) |>
+  select(ticket_type, group, qa_scored, qa_mean, qa_rank, replies, satisfied_share, csat_rank, rank_gap) |>
+  kable(caption = sprintf("QA vs. Satisfaction Rank by Ticket Type (Spearman across the 11 Types: rho = %.2f, p = %s)",
+                          unname(cor_types$estimate), signif(cor_types$p.value, 2)))
+```
+
+```{r}
+#| label: qa-vs-csat-agents
+# The same comparison across the 12 agents (the agent chart is in section 3)
+agent_qa_csat <- tickets |>
+  filter(answered) |>
+  group_by(agent, team) |>
+  summarise(qa_scored       = sum(!is.na(qa)),
+            qa_mean         = mean(qa, na.rm = TRUE),
+            replies         = sum(survey_replied),
+            satisfied_share = sum(satisfied, na.rm = TRUE) / replies,
+            .groups = "drop") |>
+  mutate(qa_rank   = min_rank(desc(qa_mean)),
+         csat_rank = min_rank(desc(satisfied_share)),
+         rank_gap  = abs(qa_rank - csat_rank))
+cor_agents <- cor.test(agent_qa_csat$qa_mean, agent_qa_csat$satisfied_share,
+                       method = "spearman", exact = FALSE)
+
+agent_qa_csat |>
+  arrange(desc(rank_gap)) |>
+  mutate(qa_mean = round(qa_mean, 2), satisfied_share = pct(satisfied_share)) |>
+  kable(caption = sprintf("QA vs. Satisfaction Rank by Agent (Spearman across the 12 Agents: rho = %.2f, p = %s)",
+                          unname(cor_agents$estimate), signif(cor_agents$p.value, 2)))
+```
+
+*QA and CSAT are notably misaligned. Excluding QA scores of 3 (neutral), 43% of the remaining tickets have opposing QA and CSAT scores. Agent rankings run in opposite directions (rho = -.50), meaning agents with the highest QA scores tend to have the lowest CSATs. Carla and Roger are prime examples. Roger has the highest QA score (4.12), but only 1 of 6 CSAT responses was "Satisfied." Carla shows the inverse, with the lowest QA score (2.30) and 5 of 7 CSAT responses “Satisfied.” Sample sizes are very small (p = .10), so the results are inconclusive, which is a major limitation. Misalignment matters because customer satisfaction can directly influence retention. Multiple shortcomings with CSAT and QA have already been outlined. The following industry article, titled “Quality Assurance and Customer Satisfaction: Three Ways to Ensure Alignment,” offers excellent insight into this phenomenon and can be found at this link: <https://www.copc.com/quality-assurance-and-customer-satisfaction-three-ways/>. Some notable excerpts from the article (direct quotes are in quotation marks; the rest is paraphrased): it is better to measure three quality metrics vs. one overall score. “Using an overall score to measure quality often produces inflated results and doesn’t provide an accurate view of performance.” “Using a single score can also be deceptive to leaders who do not take action because the organization appears to be performing well.” “Measuring quality from the customer, compliance and business perspectives gives you a more accurate view of performance.” “Combining attributes, such as resolving the customer’s issue with logging calls correctly or following privacy regulations, doesn’t make sense because it tempers the score.” Precise performance insights can be measured using three quality components: “Customer Critical Accuracy measures quality from the customer’s perspective.” “Issue resolution and clear communication are two examples of customer critical attributes that significantly impact customer experience.” “Compliance Critical Accuracy measures how often compliance requirements are met in relation to regulatory and legal requirements.” “Errors in this area could cause company liability.” “Disclosing sensitive information without the proper identification is an example of a compliance error.” “Business Critical Accuracy measures how well the agent followed critical business processes.” These attributes may not matter to customers but can lead to unnecessary costs and potential revenue loss. Examples include “accurately logging calls or attempting to close a sale.” “A primary reason for QA and CSAT misalignment is that evaluators often assess from the perspective of an organization or agent instead of the customer.” “For instance, assessors often consider the transaction a pass when an agent does everything right but can’t provide a solution due to policy.” “In contrast, the customer would likely think the transaction failed since the agent couldn’t resolve their issue.” “The customer will probably indicate their dissatisfaction if asked about their experience in a survey.” “It would fail if the transaction were correctly scored from the customer’s perspective.” “Most importantly, the quality process would capture the specific reason for not resolving the issue.” “In this case, the failure is because the policy prevents resolution.”*
+
+## Effort and Reach by Ticket Type
+
+```{r}
+#| label: effort-by-type
+tickets |>
+  filter(answered) |>
+  with_group() |>
+  group_by(ticket_type) |>
+  summarise(tickets        = n(),
+            accounts       = n_distinct(account_id),
+            total_hours    = round(sum(handle_s, na.rm = TRUE) / 3600, 1),
+            median_minutes = round(median(handle_s, na.rm = TRUE) / 60, 1)) |>
+  bind_rows(tickets |> filter(call_status %in% "Abandoned") |>
+              summarise(ticket_type = unanswered_label, tickets = n(),
+                        accounts = n_distinct(account_id))) |>
+  mutate(group = group_mark(ticket_type)) |>
+  relocate(group, .after = ticket_type) |>
+  arrange(desc(tickets)) |>
+  kable(caption = paste0("Agent handling time and accounts affected, by ticket type. The ", group_label,
+                         " row combines its three types. Unanswered calls have no handling time."))
+```
+
+## Recurrence by Ticket Type
+
+```{r}
+#| label: recurrence-by-type
+#| fig-height: 4.5
+# Recurrence: how often the same account comes back with the same type of ticket.
+# Repeat tickets = an account's tickets of that type after its first one.
+# The combined group row counts any group ticket after the account's first group
+# ticket, whichever of the three types it is, so it repeats more by construction.
+recurrence <- tickets |>
+  filter(answered) |>
+  with_group() |>
+  arrange(ticket_type, account_id, created) |>
+  group_by(ticket_type, account_id) |>
+  mutate(gap_days = as.numeric(difftime(created, lag(created), units = "days"))) |>
+  group_by(ticket_type) |>
+  summarise(tickets         = n(),
+            accounts        = n_distinct(account_id),
+            repeat_accounts = n_distinct(account_id[!is.na(gap_days)]),
+            repeat_tickets  = sum(!is.na(gap_days)),
+            median_gap      = median(gap_days, na.rm = TRUE)) |>
+  mutate(repeat_share = repeat_accounts / accounts,
+         wilson(repeat_accounts, accounts),
+         role = type_role(ticket_type)) |>
+  arrange(desc(repeat_share), desc(tickets))
+
+recurrence |>
+  transmute(`Ticket Type`                       = ticket_type,
+            `Group`                             = group_mark(ticket_type),
+            `Tickets`                           = tickets,
+            `Accounts`                          = accounts,
+            `Accounts with 2+`                  = sprintf("%d (%s)", repeat_accounts, pct(repeat_share)),
+            `Repeat Tickets`                    = repeat_tickets,
+            `Share of Tickets That Are Repeats` = pct(repeat_tickets / tickets),
+            `Median Days between Repeats`       = if_else(is.na(median_gap), "-",
+                                                          format(round(median_gap, 1), nsmall = 1))) |>
+  kable(caption = "Recurrence by Ticket Type")
+
+ggplot(recurrence, aes(repeat_share, fct_reorder(ticket_type, repeat_share))) +
+  geom_errorbarh(aes(xmin = ci_lo, xmax = ci_hi), height = 0.25, colour = "#9c9c9c") +
+  geom_point(aes(colour = role), size = 2.8) +
+  geom_text(aes(x = 1.04, label = paste(repeat_accounts, "of", accounts)),
+            hjust = 0, size = 3, colour = "#666666") +
+  scale_colour_manual(values = role_cols) +
+  scale_x_continuous(labels = pct, breaks = seq(0, 1, 0.25)) +
+  coord_cartesian(xlim = c(0, 1.2)) +
+  labs(title = "Accounts with Two or More Tickets of the Same Type",
+       subtitle = "Dot = share of accounts; line = 95% interval",
+       x = "Share of Accounts with 2+ Tickets", y = NULL, colour = NULL,
+       caption = paste0("Answered tickets, Sep 15 to Oct 15, 2024.\n",
+                        "The ", group_label, " row combines its three types, so a repeat can be any of them."))
+```
+
+## Can Customers Reach Us?
+
+```{r}
+#| label: abandon-by-team
+phone <- tickets |> filter(channel == "Phone")
+
+phone |>
+  group_by(team) |>
+  summarise(calls = n(),
+            abandoned = sum(call_status == "Abandoned"),
+            abandon_rate = pct(abandoned / calls),
+            median_wait_connected_s = median(queue_s[call_status == "Connected"]),
+            median_wait_abandoned_s = median(queue_s[call_status == "Abandoned"])) |>
+  kable(caption = "Phone Calls by Team")
+```
+
+```{r}
+#| label: abandon-by-hour
+#| fig-height: 5
+phone |>
+  count(team, hour, call_status) |>
+  ggplot(aes(hour, n, fill = call_status)) +
+  geom_col(width = 0.85) +
+  facet_wrap(~ team, ncol = 1) +
+  scale_fill_manual(values = col_status, breaks = c("Connected", "Abandoned")) +
+  scale_x_continuous(breaks = seq(0, 23, 3), labels = \(h) sprintf("%02d:00", h)) +
+  labs(title = "Phone Calls by Hour of Day (Pacific)", x = NULL, y = "Calls", fill = NULL)
+```
+
+```{r}
+#| label: coverage-gaps
+phone |>
+  group_by(team, hour) |>
+  summarise(calls = n(), connected = sum(call_status == "Connected"), .groups = "drop") |>
+  group_by(team) |>
+  summarise(`Hours with calls but none connected` = paste(hour[connected == 0], collapse = ", "),
+            `Calls in those hours` = sum(calls[connected == 0])) |>
+  kable()
+```
+
+```{r}
+#| label: queue-cutoffs
+#| fig-height: 5.5
+team_rates <- phone |>
+  group_by(team) |>
+  summarise(calls = n(), abandoned = sum(call_status == "Abandoned")) |>
+  mutate(panel = sprintf("%s: %d calls, %d abandoned (%s)",
+                         team, calls, abandoned, pct(abandoned / calls)))
+
+max_wait_connected <- max(phone$queue_s[phone$call_status == "Connected"])
+over_60 <- phone |> filter(queue_s > 60)
+
+phone |>
+  left_join(select(team_rates, team, panel), by = "team") |>
+  mutate(call_status = factor(call_status, levels = c("Abandoned", "Connected"))) |>
+  ggplot(aes(queue_s, fill = call_status)) +
+  geom_histogram(binwidth = 10, boundary = 0, closed = "right",
+                 colour = "white", linewidth = 0.3) +
+  geom_vline(xintercept = c(20, 60), linetype = "dashed", colour = "#666666") +
+  geom_text(data = tibble(x = c(20, 60), label = c(" 20 s", " 60 s")),
+            aes(x = x, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = 0, vjust = 1.5, size = 3, colour = "#666666") +
+  facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = col_status, breaks = c("Connected", "Abandoned")) +
+  scale_x_continuous(breaks = seq(0, max(phone$queue_s), 20)) +
+  labs(title = "Phone Calls by Time in Queue",
+       subtitle = sprintf(paste0("Longest wait on a connected call: %d s. ",
+                                 "Calls that waited over 60 s: %d, of which abandoned: %d."),
+                          max_wait_connected, nrow(over_60),
+                          sum(over_60$call_status == "Abandoned")),
+       x = "Seconds in Queue (10-Second Bins)", y = "Calls", fill = NULL,
+       caption = "Each panel has its own y scale, because Support takes about four times as many calls as Billing.")
+```
+
+*No connected call waited longer than 20 seconds. Abandoned call wait times show a strange distribution: either 20 seconds or less (48) or over 60 seconds (88). Two problems stand out: 47 of the 48 short abandons (20 seconds or less) occurred during hours when that team connected no calls at all, so nobody was there; 75 of the 88 long abandons (over 60 seconds) occurred during hours when it was connecting other calls (by hour of day). Billing's no-answer hours account for 30 of its 39 abandoned calls. The data suggests calls must be answered within about 20 seconds, or they get abandoned. All 280 connected calls waited 20 seconds or less. Every call (88) that waited more than 60 seconds was abandoned. Billing had a higher abandoned call rate (50%) than Support (29%). Billing had calls but no connections from 11 PM to 9 AM; Support only from 3 to 5 AM. Logically, support hours would need to coincide with the operating hours of restaurants.*
+
+## Unanswered Calls in a Row
+
+*rsu659 provides an anecdotal example of a customer calling four times; each time, the call was abandoned. So, it is worth exploring what a customer goes through before reaching someone to evaluate the extent to which abandoned calls are a pain point.*
+
+```{r}
+#| label: unanswered-runs
+# A run = consecutive abandoned calls on one account, with no answered contact in between.
+# Each run ends with the account's next contact: a connected call, an email,
+# or nothing later in the data.
+ended_levels <- c("Connected call", "Email", "No later contact")
+
+runs <- tickets |>
+  arrange(account_id, created) |>
+  group_by(account_id) |>
+  mutate(is_abandoned  = call_status %in% "Abandoned",
+         run_id        = cumsum(is_abandoned & !lag(is_abandoned, default = FALSE)),
+         next_outcome  = lead(outcome),
+         next_ticket   = lead(ticket_id),
+         next_created  = lead(created)) |>
+  filter(is_abandoned) |>
+  group_by(account_id, run_id) |>
+  summarise(calls          = n(),
+            first_ticket   = first(ticket_id),
+            last_ticket    = last(ticket_id),
+            start          = first(created),
+            last_call      = last(created),
+            teams_tried    = paste(sort(unique(team)), collapse = " + "),
+            ended_by       = last(next_outcome),
+            answer_ticket  = last(next_ticket),
+            answer_time    = last(next_created),
+            .groups = "drop") |>
+  mutate(ended_by        = factor(replace_na(ended_by, "No later contact"), levels = ended_levels),
+         days_spanned    = as.numeric(difftime(last_call, start, units = "days")),
+         hours_to_answer = as.numeric(difftime(answer_time, start, units = "hours")))
+
+runs |>
+  summarise(runs                   = n(),
+            accounts               = n_distinct(account_id),
+            abandoned_calls        = sum(calls),
+            runs_of_2_or_more      = sum(calls >= 2),
+            longest_run            = max(calls),
+            ended_connected_call   = pct(mean(ended_by == "Connected call")),
+            ended_email            = pct(mean(ended_by == "Email")),
+            no_later_contact       = pct(mean(ended_by == "No later contact")),
+            median_hours_to_answer = round(median(hours_to_answer, na.rm = TRUE), 1)) |>
+  kable(caption = "Runs of unanswered calls. Hours to answer run from the first unanswered call to the account's next contact, which may be about a different issue.")
+```
+
+```{r}
+#| label: unanswered-runs-chart
+runs |>
+  count(calls, ended_by) |>
+  ggplot(aes(factor(calls), n, fill = ended_by)) +
+  geom_col(width = 0.7, colour = "white", linewidth = 0.3,
+           position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = c("Connected call" = "#257de0", "Email" = "#00b894",
+                               "No later contact" = "#c4c4c4")) +
+  labs(title = "Unanswered Calls in a Row, and How the Run Ended",
+       x = "Unanswered Calls in a Row", y = "Runs", fill = "Next Contact:",
+       caption = "Runs that began before Sep 15 are cut off at the start of the data.")
+
+runs |>
+  count(calls, ended_by) |>
+  pivot_wider(names_from = ended_by, values_from = n, values_fill = 0) |>
+  rename(`Unanswered calls in a row` = calls) |>
+  kable(caption = "Runs by Length and by the Next Contact")
+```
+
+```{r}
+#| label: unanswered-runs-teams
+# Did the customer try one team or both during the run?
+runs |>
+  count(teams_tried, ended_by) |>
+  pivot_wider(names_from = ended_by, values_from = n, values_fill = 0) |>
+  left_join(runs |> group_by(teams_tried) |>
+              summarise(runs = n(), median_calls = median(calls),
+                        median_hours_to_answer = round(median(hours_to_answer, na.rm = TRUE), 1)),
+            by = "teams_tried") |>
+  relocate(teams_tried, runs, median_calls) |>
+  kable(caption = "Runs by the Team(s) the Unanswered Calls Went To")
+```
+
+```{r}
+#| label: unanswered-runs-next-contact
+# Hours to the account's next contact, counted from the first and from the last
+# unanswered call in the run. Runs with no later contact are left out.
+runs |>
+  filter(!is.na(answer_time)) |>
+  mutate(hours_from_last_call = as.numeric(difftime(answer_time, last_call, units = "hours"))) |>
+  summarise(runs_with_next_contact  = n(),
+            median_hours_from_first = round(median(hours_to_answer), 1),
+            median_hours_from_last  = round(median(hours_from_last_call), 1),
+            within_24h_of_last_call = sum(hours_from_last_call <= 24),
+            share_within_24h        = pct(mean(hours_from_last_call <= 24))) |>
+  kable(caption = "Hours from a Run of Unanswered Calls to the Account's Next Contact")
+```
+
+```{r}
+#| label: unanswered-runs-next-type
+# What type is the next contact after a run? Compared with the share of each
+# type among all answered tickets (the base rate).
+next_contacts <- runs |>
+  filter(!is.na(answer_ticket)) |>
+  left_join(tickets |> select(answer_ticket = ticket_id, next_type = ticket_type),
+            by = "answer_ticket")
+
+bind_rows(
+  tibble(contacts = "Next contact after a run",
+         tickets  = nrow(next_contacts),
+         in_group = sum(next_contacts$next_type %in% group_types)),
+  tibble(contacts = "All answered tickets (base rate)",
+         tickets  = nrow(answered_tix),
+         in_group = group_n)
+) |>
+  mutate(share_in_group = pct(in_group / tickets)) |>
+  rename(!!paste("In", group_label) := in_group) |>
+  kable(caption = paste0("Next Contacts after a Run That Are in the ", group_label,
+                         ", against the Base Rate"))
+
+next_contacts |>
+  mutate(next_type = replace_na(next_type, "(no type)")) |>
+  count(next_type, name = "next_contacts") |>
+  mutate(share_of_next = next_contacts / sum(next_contacts)) |>
+  full_join(answered_tix |>
+              mutate(next_type = replace_na(ticket_type, "(no type)")) |>
+              count(next_type, name = "answered_tickets") |>
+              mutate(share_of_answered = answered_tickets / sum(answered_tickets)),
+            by = "next_type") |>
+  mutate(across(c(next_contacts, share_of_next), \(x) replace_na(x, 0)),
+         in_group = if_else(next_type %in% group_types, "Yes", "")) |>
+  arrange(desc(next_contacts)) |>
+  mutate(across(starts_with("share"), pct)) |>
+  rename(ticket_type = next_type) |>
+  relocate(ticket_type, in_group) |>
+  kable(caption = "Ticket Type of the Next Contact after a Run, against All Answered Tickets")
+```
+
+```{r}
+#| label: unanswered-runs-longest
+# Change head() to show more or fewer runs
+runs |>
+  arrange(desc(calls), desc(hours_to_answer)) |>
+  head(10) |>
+  transmute(account_id, calls, first_ticket, last_ticket,
+            started = format(start, "%a %b %d %H:%M"), days_spanned = round(days_spanned, 1),
+            teams_tried, ended_by,
+            answer_ticket, hours_to_answer = round(hours_to_answer, 1)) |>
+  kable(caption = "Longest Runs of Unanswered Calls")
+```
+
+*67% of unanswered-call runs ended in a connected call, so the harm lands only when the problem isn't fixed before service. The data shows a median of 66 hours elapsed after the first unanswered call, or 51 hours after the last call in a string of unanswered calls. 66 hours could mean an entire weekend of lost service for a restaurant. That could be devastating, depending on the time of year. Depending on the issue, there may be no ex-post-facto fix. Restaurants are a perishable goods industry. Unsold seats “perish,” meaning if the issue isn’t fixed with a night's reservation, it’s too late to fix it the next day.*
+
+## Repeat Contact and Ownership
+
+```{r}
+#| label: by-account
+by_account <- tickets |>
+  group_by(account_id) |>
+  summarise(contacts     = n(),
+            agents       = n_distinct(agent[answered]),   # answered contacts only
+            answered     = sum(answered),
+            abandoned    = sum(call_status %in% "Abandoned"),
+            ticket_types = n_distinct(na.omit(ticket_type)),
+            first        = min(created),
+            last         = max(created)) |>
+  arrange(desc(contacts))
+
+by_account |>
+  summarise(accounts = n(),
+            median_contacts = median(contacts),
+            median_agents   = median(agents),
+            median_types    = median(ticket_types),
+            accounts_with_abandoned_call = sum(abandoned > 0)) |>
+  kable(caption = "Contacts per Account over the Period")
+
+ggplot(by_account, aes(contacts)) +
+  geom_histogram(binwidth = 1, fill = col_main, colour = "white") +
+  labs(title = "Contacts per Account", x = "Contacts in the Period", y = "Accounts")
+```
+
+```{r}
+#| label: logged-accounts
+tickets |>
+  filter(ticket_id %in% log_ids) |>
+  distinct(account_id) |>
+  inner_join(by_account, by = "account_id") |>
+  select(-first, -last) |>
+  kable(caption = "Accounts behind the Calls and Emails")
+```
+
+*The catalyst for checking repeat contacts per account and ownership was information from the calls and emails. One agent told an account, regarding a billing issue, that it was being pended for 2 outstanding invoices; another agent told the account it was allowed up to 5 outstanding invoices. Carla said invoices had to be paid within seven days, while Sam said up to five could be overdue. The data shows repeat contact is spread in a near-normal distribution across accounts. This matters because every time a customer reaches a different agent, prior context is lost; each new agent is starting from square one. The data shows that the median account had contacts with five different agents over the period. Emails that should not have been sent (ihn138), the agent's “I’m not actually sure why the emails were sent” statement, the revenue-guarantee opt-out that was confirmed but later charged to the account in error (uva472), and the conflicting invoice rules could have been avoided by assigning accounts to designated agents. Assigning accounts to a primary agent could reduce errors. A primary agent may also reduce abandoned call times or consecutive unanswered calls. This could make customers less likely to call during hours with no coverage, a significant cause of abandoned calls. The data shows that 60 of the 136 abandoned calls, or 44%, occurred during these coverage gaps. If customers knew when their specific agent would be available, they might be less likely to call during hours when an agent is unavailable, which compounds frustration. An alternative solution would be publishing clear support hours or offering a callback feature. Notably, the company may already assign a primary account owner, and correlation famously doesn’t prove causation. Given restaurant operating hours, some agent variability and coverage spread are inevitable.*
+
+## Account Journeys
+
+```{r}
+#| label: account-journey
+#| fig-height: 3.2
+plot_account <- function(id) {
+  d <- tickets |> filter(account_id == id) |> arrange(created) |>
+    group_by(outcome) |>
+    mutate(label_vjust = if_else(row_number() %% 2 == 1, -1.1, 2.1)) |>   # alternate above / below
+    ungroup()
+  ggplot(d, aes(created, outcome, colour = outcome)) +
+    geom_point(data = filter(d, ticket_type %in% group_types), shape = 21, size = 5.5,
+               colour = "#191919", stroke = 0.8) +
+    geom_point(size = 3) +
+    geom_text(aes(label = if_else(ticket_id %in% log_ids, paste0(agent, " *"), agent),
+                  vjust = label_vjust),
+              size = 2.7, colour = "#666666", check_overlap = TRUE) +
+    scale_colour_manual(values = col_outcome, guide = "none") +
+    scale_y_discrete(limits = c("Abandoned call", "Connected call", "Email")) +
+    scale_x_datetime(expand = expansion(mult = 0.08)) +
+    labs(title = paste0("Account ", id, ": ", nrow(d), " Contacts"),
+         x = NULL, y = NULL,
+         caption = paste0("* = has a call recording or email; ring = ", group_label, " ticket"))
+}
+
+# Three accounts behind the calls and emails that show the story best:
+# 73398 (rsu659): 4 unanswered calls over 19 days, to both teams, then an email about a missing reservation
+plot_account("73398")
+
+# 81580 (yxf337, ihn138): 14 contacts, 5 unanswered calls and 6 Reservation Group tickets, across 7 agents
+plot_account("81580")
+
+# 64916 (ndn360): the same reservation problems again and again (4 overbooking, 1 missing) over 4 weeks, 4 agents
+plot_account("64916")
+```
+
+*These three accounts highlight the impact of repeated unanswered calls. Account 73398 had 4 unanswered calls in a row over 19 days, culminating in an email from an unhappy customer. Account 81580 had 14 contacts across 7 different agents, with 5 unanswered calls total. 6 tickets for this account were in the aggregate Reservation Group. Account 64916 had recurring reservation issues over 4 weeks, with 4 different agents. The call with Kate (ndn360) was a stellar example of service recovery, but it was a one-off. The customer experienced the same problem twice in the same day: on Oct 10, Sam took the call (tod781) for overbooking at 7:11 AM; 13 hours later, Kate’s ndn360 call came at 8:07 PM. As we do not have the log of Sam’s call, we do not know what, if any, corrective actions he took. Kate noted on the call that she was “turning down the sensitivity of your urgent replacement setting,” after which there were no more Reservation Group tickets in the remaining 5 days of the data (there was one abandoned call on Oct 12). Five days is too small a sample period to judge effectiveness. Reservation problems persisted for this account across four separate agents and four weeks before that call. This supports the idea that this is a high-impact area for process improvement and that it shouldn’t be agent-dependent. Note: I chose these accounts because they included calls or emails. They support my arguments; however, they do not prove them on their own.*
+
+## Pain-Point Rubric
+
+```{r}
+#| label: rubric
+# Uses pain_groups from the grouping chunk (set group_types there).
+# For a different grouping, edit pain_groups directly, e.g.
+#  pain_groups <- pain_groups |>
+#    mutate(candidate = case_when(
+#      ticket_type %in% c("Type A", "Type B") ~ "Your group name",
+#      .default = candidate))
+
+rubric <- tickets |>
+  filter(answered) |>
+  inner_join(pain_groups, by = "ticket_type") |>
+  group_by(candidate) |>
+  summarise(tickets           = n(),
+            share_of_answered = n() / k$n_answered,
+            accounts          = n_distinct(account_id),
+            survey_replies    = sum(survey_replied),
+            unsatisfied_share = sum(survey_replied & !satisfied, na.rm = TRUE) / sum(survey_replied),
+            handling_hours    = sum(handle_s, na.rm = TRUE) / 3600) |>
+  bind_rows(
+    tickets |>
+      filter(call_status %in% "Abandoned") |>
+      summarise(candidate = paste(unanswered_label, "(no ticket type)"),
+                tickets = n(), accounts = n_distinct(account_id))
+  ) |>
+  arrange(desc(tickets))
+
+# Add your own criteria as columns, e.g. a severity score you assign:
+#  rubric <- rubric |> left_join(tribble(~candidate, ~severity, ...), by = "candidate")
+
+rubric |>
+  mutate(share_of_answered = pct(share_of_answered),
+         unsatisfied_share = pct(unsatisfied_share),
+         handling_hours    = round(handling_hours, 1)) |>
+  kable()
+```
+
+*Ultimately, the unanswered calls are always a secondary issue. The customer is calling for a different reason. The data does give some insight into potential reasons for unanswered calls. 80 of 93 unanswered call sequences end in an answered call or email, which then records the ticket type. This assumes all preceding calls were for the same issue, which may or may not be true. As previously stated, a reservation error is only relevant in the moment because of the perishability problem, so a customer is unlikely to keep calling about it ex post facto. A billing error could be an issue in perpetuity until resolved. 31 of those 80 (39%) fall into the grouping I have designated as a reservation problem, which is slightly below the group's share of total answered tickets (44%). Unanswered calls can’t be the biggest pain point because they are always ancillary to the initial issue. It is still a major problem, as it only adds to the frustration and pain of the initial issue. Again, because the customer is trying to reach support, it almost logically can’t be the biggest pain point. Without the initial problem, they wouldn't have to do this in the first place. This leaves the Reservation Group as the clear primary pain point. The Reservation Group has the most answered tickets: 160 total, or 44%. As an issue, it impacts the greatest number of accounts: 52 out of 56. In addition to affecting the most accounts, recurrence is strong: 46 of the 52 accounts (88%) had more than one Reservation Group ticket, vs. 22 of 41 for Performance and 18 of 39 for Billing. To counter the argument that aggregation is doing the heavy lifting, Overbooking alone had 21 of 42 accounts with more than one ticket, which is still a compelling case as a top contender. The Reservation Group requires the most agent-hours for support at 17.8 hours. Per ticket, the group’s median handling time is 6.6 minutes, similar to all of the other ticket types. This suggests agent-hours aren't driven by abnormally long ticket times, indicating this is a common problem. It has the most tangible, direct impact on revenue, guest satisfaction, and operational efficiency. Evidence of this comes from the issues highlighted in ndn360 and xdf177. In both cases, the company incurred a direct cost. What isn’t measured is the cost to the customer. Negative guest experiences can have broader-reaching implications, especially through avenues such as social media. We don’t have a dollar-value measure of the stress placed on the restaurant operator and staff when handling these situations with customers. In real situations, on a busy Friday night, in prime markets, there won’t necessarily be an easy fix for a mistake. Take a hypothetical in which a guest is visiting NYC from abroad. They’re only there for one weekend. If a mistake is made, it isn’t easy to get last-minute reservations at trendy restaurants on peak nights in the City. Many externalities aren’t captured by this data. Perhaps the guest leaves negative reviews or is an influencer and launches a campaign against the business. These things can, and do, happen. The Reservation Group is also most directly related to what this tool is meant to streamline. These errors directly undermine the core value proposition outlined in the case prompt.*
+
+# 2. Highest Effect-Size Change
+
+*The single most effective change to address recurring Reservation Group issues would be to add a settings-audit trigger to the company’s SOPs. We know the functionality to change sensitivity settings exists, as the logs discuss it as an option to address overbookings. This would work as follows: when an agent begins a Reservation Group ticket, they review that account’s ticket history. If another Reservation Group ticket was created within the previous 14 days, the agent designates the account for a settings audit. Ideally, the audit would be performed on the spot. It would be the fastest solution and require no follow-up, making it less likely to be forgotten or lost. It would mitigate the risk of anything being lost in translation during a handoff. One obvious limitation is timing. During busy hours, it may be impractical to perform an audit immediately. Establishing a policy to schedule a follow-up within 48 hours would therefore be ideal. This would also help catch ancillary issues such as revenue-guarantee opt-outs, floor plans, etc., and could potentially extend to include billing info such as account credit terms in the future. Several factors make this high-impact: it touches the highest number of accounts, with the highest frequency; 46 of 52 accounts, or nearly all, had more than one occurrence; it is cheap and fast to implement (it only requires a simple checklist, potentially some new training regarding settings adjustment, and the data is already available). Account scale and scope would be useful metrics for determining the trigger threshold; for example, a 40-seat restaurant will be far more sensitive to overbookings than a 200-seat restaurant. Other notable areas in which improvements could be made include clearly defining SOPs (e.g., the same account receiving different information regarding the number of allowable outstanding invoices), creating an official service-recovery playbook (Kate's ndn360 already exists as a template), designating primary agents for accounts, and general data auditing (for example, reviewing the website to ensure the address is up to date).*
+
+## Audit Trigger Window and Tickets Touched
+
+```{r}
+#| label: audit-trigger
+# Audit trigger: a second Reservation Group ticket on the same account within N days.
+# For each window: the accounts that would be flagged, and the later group tickets on
+# those accounts after the trigger ticket (the most an audit could have prevented).
+# Upper bounds: assumes the audit happens right after the trigger and fixes the cause.
+# The data covers one month, so 30 days is the same as "any second ticket".
+group_tix <- tickets |>
+  filter(answered, ticket_type %in% group_types) |>
+  arrange(account_id, created) |>
+  group_by(account_id) |>
+  mutate(gap_days = as.numeric(difftime(created, lag(created), units = "days"))) |>
+  ungroup()
+
+trigger_row <- function(n_days) {
+  trig <- group_tix |>
+    filter(!is.na(gap_days), gap_days <= n_days) |>
+    group_by(account_id) |>
+    summarise(trigger_time = min(created))
+  later <- group_tix |> inner_join(trig, by = "account_id")
+  tibble(window    = n_days,
+         flagged   = nrow(trig),
+         after     = sum(later$created > later$trigger_time),
+         after_lag = sum(later$created > later$trigger_time + days(1)))
+}
+
+map_dfr(c(7, 14, 30), trigger_row) |>
+  transmute(`Trigger Window`                  = paste(window, "days"),
+            `Accounts Flagged`                = sprintf("%d of %d", flagged,
+                                                        n_distinct(group_tix$account_id)),
+            `Later Reservation Group Tickets` = after,
+            `Share of All Group Tickets`      = pct(after / nrow(group_tix)),
+            `With a 1-Day Audit Lag`          = after_lag) |>
+  kable(caption = "Accounts Flagged and Later Reservation Group Tickets by Trigger Window")
+
+# How far apart repeat group tickets on the same account are
+group_tix |>
+  filter(!is.na(gap_days)) |>
+  summarise(`Repeat Tickets`  = n(),
+            `Median (Days)`   = round(median(gap_days), 1),
+            `75th Percentile` = round(quantile(gap_days, 0.75), 1),
+            `90th Percentile` = round(quantile(gap_days, 0.90), 1)) |>
+  kable(caption = "Days between Consecutive Reservation Group Tickets on the Same Account")
+```
+
+```{r}
+#| label: touched
+# Tickets the change would touch: the later Reservation Group tickets on accounts
+# flagged by a second group ticket within trigger_days (the matching row above).
+# These feed the effect sizing below.
+trigger_days <- 14
+
+flagged_accounts <- group_tix |>
+  filter(!is.na(gap_days), gap_days <= trigger_days) |>
+  group_by(account_id) |>
+  summarise(trigger_time = min(created))
+
+touched <- group_tix |>
+  inner_join(flagged_accounts, by = "account_id") |>
+  filter(created > trigger_time)
+
+tibble(`Tickets`              = nrow(touched),
+       `Share of All Tickets` = pct(nrow(touched) / k$n_tickets),
+       `Accounts`             = n_distinct(touched$account_id),
+       `Handling Hours`       = round(sum(touched$handle_s, na.rm = TRUE) / 3600, 1)) |>
+  kable(caption = sprintf("Tickets the Change Would Touch (%d-Day Trigger)", trigger_days))
+```
+
+## Sizing the Effect
+
+```{r}
+#| label: effect-size
+# Share of touched tickets the change is expected to prevent or fix:
+#  a low / mid / high range.
+effect_range <- c(low = 0.30, mid = 0.45, high = 0.60)
+
+if (anyNA(effect_range)) {
+  cat("[Set effect_range above to size the change.]\n")
+} else {
+  tibble(scenario         = names(effect_range),
+         assumed_effect   = pct(effect_range),
+         tickets_per_month = round(nrow(touched) * effect_range),  # the data covers ~1 month
+         hours_per_month  = round(sum(touched$handle_s, na.rm = TRUE) / 3600 * effect_range, 1)) |>
+    kable()
+}
+```
+
+*The only example we have is Kate's. No new Reservation Group tickets were issued in the five days following her adjustment. The target range of effect is 30% to 60%, meaning a 30% to 60% reduction in repeat tickets after a trigger is activated. This will be tracked via recurrence by ticket type. Currently, roughly 60 Reservation Group tickets per month come in after a second ticket within 14 days; the goal is to reduce that to 24 to 42.*
+
+*This change stays within the rules, as it is explicitly stated in the logs that the functionality to adjust sensitivity already exists as a feature. Adding policies and procedures does not fundamentally alter a product.*
+
+# 3. Agent Ranking
+
+*The agent rankings have real data limitations. CSAT and QA sample sizes are small, with only a few replies per agent, and the two metrics disagree. Given these limitations, it is better to rank the agents by category and assign tiers of Top, Mid, and Needs Support. Using equal weights based on these five metrics—QA mean, satisfied share, survey offer rate, same-issue repeats within 7 days, and handling time vs. team—with each metric compared within the agent’s own team (if an agent has few replies, they are pulled toward the team’s value), the tiers are as follows (it is important to note that there is a near tie among ranks 3 to 10, and only the ends are clear):*
+
+- *Top: 1. Kate Miller, 2. Haley Zhang, 3. George White, 4. Linda Nguyen*
+- *Mid: 5. Marcus Bell, 6. Sam Patel, 7. Roger Philips, 8. Lisa Bowman*
+- *Needs Support: 9. Carla King, 10. Mary Fowler, 11. Nina Johnson, 12. David Wu*
+
+## Calls and Emails by Agent
+
+*Having at most one or two calls or emails per agent, versus 21 to 56 assigned tickets each, means the calls and emails cannot be expected to represent the typical interaction. We don’t know how they were selected. Carla’s and Sam’s calls show this point well. Their call quality is inversely related to their tiers.*
+
+- *Kate (ndn360, QA 5, Satisfied): Excellent service recovery. Changed sensitivity.*
+- *David (xdf177, QA 3, not offered; rsu659 email, Unsatisfied): The cause is the same as ndn360's; $100 credit given to the customer on the next invoice, no sensitivity change.*
+- *Haley (nef439, QA 3; ktn946 email, Satisfied): Offered potential stopgaps and escalated the issue to the technical team.*
+- *Linda (idj419): Quoted a maximum of 2 overdue invoices and offered to contact the chain's corporate AP.*
+- *Sam (ihn138, QA 1, Satisfied): "I'm not actually sure why the emails were sent"; quoted a 5-invoice rule that contradicts Linda's quoted 2.*
+- *Marcus (gbj635, QA 3): Said the lockbox address on the website was outdated; the customer stated, "This has been a terrible experience."*
+- *Carla (uva472, QA 5; yxf337 email): Revenue-guarantee opt-out; found the signup email and billing’s confirmation of the opt-out.*
+
+## Scorecard
+
+```{r}
+#| label: scorecard
+#| column: page
+team_medians <- tickets |>
+  filter(answered) |>
+  group_by(team) |>
+  summarise(team_median_handle_s = median(handle_s, na.rm = TRUE))
+
+scorecard <- tickets |>
+  group_by(agent, team) |>
+  summarise(assigned          = n(),
+            n_answered        = sum(answered),
+            abandoned_routed  = sum(call_status %in% "Abandoned"),
+            emails            = sum(channel == "Email"),
+            logs              = sum(ticket_id %in% log_ids),
+            qa_n              = sum(!is.na(qa)),
+            qa_mean           = mean(qa, na.rm = TRUE),
+            replies           = sum(survey_replied),
+            satisfied_n       = sum(satisfied, na.rm = TRUE),
+            offer_rate        = sum(survey_offered) / sum(answered),
+            median_handle_s   = median(handle_s, na.rm = TRUE),
+            median_first_reply_min = median(first_reply_s, na.rm = TRUE) / 60,
+            .groups = "drop") |>
+  mutate(satisfied_share = satisfied_n / replies,
+         wilson(satisfied_n, replies)) |>
+  left_join(team_medians, by = "team") |>
+  mutate(handle_vs_team = median_handle_s / team_median_handle_s)
+
+# Abandoned Calls = abandoned calls that carry this agent's name.
+# Handling vs. Team = the agent's median handling time / their team's median.
+# (&nbsp; keeps names and "(n=...)" on one line in the table)
+scorecard |>
+  arrange(team, agent) |>
+  transmute(Agent = str_replace_all(agent, " ", "&nbsp;"), Team = team, Assigned = assigned, Answered = n_answered,
+            `Abandoned Calls` = abandoned_routed, `Logs Provided` = logs,
+            `QA Mean (n)` = sprintf("%.2f&nbsp;(n=%d)", qa_mean, qa_n),
+            `Satisfied (of Replies)` = sprintf("%s (%d/%d)", pct(satisfied_share), satisfied_n, replies),
+            `Survey Offer Rate` = pct(offer_rate),
+            `Handling vs. Team` = round(handle_vs_team, 2),
+            `Median First Reply (Min)` = round(median_first_reply_min, 1)) |>
+  kable(caption = "Agent Scorecard (Abandoned Calls = abandoned calls with the agent's name; Handling vs. Team = agent's median handling time / team median)",
+        align = c("l", "l", rep("c", 9)))
+```
+
+```{r}
+#| label: agent-csat
+#| fig-height: 5
+ggplot(scorecard, aes(satisfied_share, fct_reorder(agent, satisfied_share))) +
+  geom_errorbarh(aes(xmin = ci_lo, xmax = ci_hi), height = 0.25, colour = "#9c9c9c") +
+  geom_point(colour = col_main, size = 2.8) +
+  geom_text(aes(x = 1, label = paste0("n = ", replies)), hjust = 0, size = 3, colour = "#666666") +
+  facet_grid(team ~ ., scales = "free_y", space = "free_y") +
+  scale_x_continuous(labels = pct, limits = c(0, 1.15), breaks = seq(0, 1, 0.25)) +
+  labs(title = "Satisfied Share of Survey Replies, by Agent",
+       subtitle = "Dot = share; line = 95% interval", x = NULL, y = NULL)
+```
+
+```{r}
+#| label: agent-csat-breakdown
+#| fig-height: 6.5
+small_n <- 10   # flag agents with fewer survey replies than this
+
+csat_cols <- c("Satisfied"         = "#257de0",
+               "Unsatisfied"       = "#f47230",
+               "Offered, no reply" = "#d9d9d9",
+               "Not offered"       = "#a6a6a6")
+csat_text <- c("#ffffff", "#ffffff", "#191919", "#191919")
+
+agent_order <- scorecard |> arrange(satisfied_share) |> pull(agent)
+
+csat_mix <- tickets |>
+  filter(answered) |>
+  mutate(csat = factor(csat, levels = c("Satisfied", "Unsatisfied", "Offered", "Not Offered"),
+                       labels = names(csat_cols))) |>
+  count(team, agent, csat) |>
+  complete(nesting(team, agent), csat, fill = list(n = 0)) |>
+  group_by(agent) |>
+  mutate(share = n / sum(n)) |>
+  ungroup() |>
+  mutate(agent = factor(agent, levels = agent_order))
+
+csat_labels <- scorecard |>
+  transmute(team, agent = factor(agent, levels = agent_order),
+            label = sprintf("%s satisfied of %d replies%s", pct(satisfied_share), replies,
+                            if_else(replies < small_n, " *", "")))
+
+ggplot(csat_mix, aes(share, agent)) +
+  geom_col(aes(fill = csat), width = 0.75, colour = "white", linewidth = 0.3,
+           position = position_stack(reverse = TRUE)) +
+  geom_text(aes(label = if_else(share >= 0.1, pct(share), ""), colour = csat),
+            position = position_stack(vjust = 0.5, reverse = TRUE), size = 2.8,
+            show.legend = FALSE) +
+  geom_text(data = csat_labels, aes(x = 1.02, label = label),
+            hjust = 0, size = 2.9, colour = "#666666") +
+  facet_grid(team ~ ., scales = "free_y", space = "free_y") +
+  scale_fill_manual(values = csat_cols) +
+  scale_colour_manual(values = setNames(csat_text, names(csat_cols))) +
+  scale_x_continuous(labels = pct, breaks = seq(0, 1, 0.25),
+                     expand = expansion(mult = c(0, 0))) +
+  coord_cartesian(xlim = c(0, 1.42), clip = "off") +
+  guides(fill = guide_legend(nrow = 1)) +
+  theme(panel.grid.major.y = element_blank()) +
+  labs(title = "Survey Outcome on Each Agent's Answered Tickets",
+       subtitle = "Sorted by Satisfied share of survey replies, within each team",
+       x = "Share of Answered Tickets", y = NULL, fill = NULL,
+       caption = paste0("* fewer than ", small_n, " survey replies, so the satisfied share is less reliable."))
+```
+
+## QA vs. Satisfaction
+
+```{r}
+#| label: agent-qa-vs-csat
+#| fig-height: 5
+ggplot(scorecard, aes(qa_mean, satisfied_share, colour = team)) +
+  geom_point(size = 3) +
+  label_layer(aes(label = agent), size = 3, colour = "#191919", show.legend = FALSE) +
+  scale_colour_manual(values = c(Billing = "#f47230", Support = "#257de0")) +
+  scale_x_continuous(expand = expansion(mult = 0.12)) +
+  scale_y_continuous(labels = pct) +
+  labs(title = "QA Mean vs. Satisfied Share, by Agent",
+       x = "QA Mean (1-5)", y = "Satisfied Share of Replies", colour = NULL)
+
+tickets |>
+  filter(survey_replied, !is.na(qa)) |>
+  count(qa, csat) |>
+  pivot_wider(names_from = csat, values_from = n, values_fill = 0) |>
+  rename(`QA Score` = qa) |>
+  kable(caption = "QA Score vs. Survey Reply, Tickets That Have Both")
+```
+
+```{r}
+#| label: qa-vs-csat-chart
+#| fig-height: 4
+qa_csat <- tickets |>
+  filter(survey_replied, !is.na(qa)) |>
+  group_by(qa) |>
+  summarise(replies = n(), satisfied_n = sum(satisfied)) |>
+  mutate(share = satisfied_n / replies, wilson(satisfied_n, replies))
+
+overall_sat <- sum(qa_csat$satisfied_n) / sum(qa_csat$replies)
+
+ggplot(qa_csat, aes(factor(qa), share)) +
+  geom_hline(yintercept = overall_sat, linetype = "dashed", colour = "#9c9c9c") +
+  geom_errorbar(aes(ymin = ci_lo, ymax = ci_hi), width = 0.15, colour = "#9c9c9c") +
+  geom_point(colour = col_main, size = 3) +
+  geom_text(aes(y = -0.07, label = paste0("n = ", replies)), size = 3, colour = "#666666") +
+  scale_y_continuous(labels = pct, breaks = seq(0, 1, 0.25)) +
+  coord_cartesian(ylim = c(-0.1, 1)) +
+  labs(title = "Satisfied Share of Survey Replies at Each QA Score",
+       subtitle = "Dot = share; line = 95% interval; dashed line = share across all these tickets",
+       x = "QA Score", y = "Satisfied Share of Replies",
+       caption = "Tickets that have both a QA score and a survey reply.")
+```
+
+```{r}
+#| label: rank-comparison
+#| fig-height: 5
+ranks <- scorecard |>
+  transmute(agent,
+            `QA Mean`         = min_rank(desc(qa_mean)),
+            `Satisfied Share` = min_rank(desc(satisfied_share)))
+
+ranks_long <- ranks |>
+  pivot_longer(-agent, names_to = "measure", values_to = "rank") |>
+  mutate(measure = fct_inorder(measure))
+
+# Tied agents share one label ("A / B")
+end_labels <- ranks_long |>
+  filter(measure %in% c(levels(measure)[1], levels(measure)[nlevels(measure)])) |>
+  group_by(measure, rank) |>
+  summarise(label = paste(agent, collapse = " / "), .groups = "drop") |>
+  mutate(left = measure == levels(measure)[1])
+
+ggplot(ranks_long, aes(measure, rank)) +
+  geom_line(aes(group = agent), colour = "#c4c4c4") +
+  geom_point(colour = col_main, size = 2.5) +
+  geom_text(data = filter(end_labels, left), aes(label = label),
+            hjust = 1, nudge_x = -0.06, size = 3, colour = "#191919") +
+  geom_text(data = filter(end_labels, !left), aes(label = label),
+            hjust = 0, nudge_x = 0.06, size = 3, colour = "#191919") +
+  scale_y_reverse(breaks = 1:12) +
+  scale_x_discrete(expand = expansion(add = 1.1)) +
+  labs(title = "Agent Rank under Different Measures (1 = Best)", x = NULL, y = "Rank")
+```
+
+## Small-Sample Adjustment
+
+```{r}
+#| label: shrunk-metrics
+#| column: page
+# Small samples: each agent's rates and means are pulled toward their team's value,
+# more strongly the fewer tickets or replies they have. An agent with n replies keeps
+# n / (n + prior_n) of their own value and takes the rest from the team.
+prior_n <- 10              # prior strength, in replies or tickets; 0 = no shrinkage
+repeat_window_days <- 7    # same account back with the same ticket type within this many days
+
+end_of_data <- max(tickets$created)
+
+# Same-issue repeat: the account came back with the same ticket type within the window.
+# Only tickets with a full window of data after them are counted.
+agent_tix <- tickets |>
+  filter(answered) |>
+  arrange(account_id, ticket_type, created) |>
+  group_by(account_id, ticket_type) |>
+  mutate(next_same = lead(created)) |>
+  ungroup() |>
+  mutate(repeat_eligible = created <= end_of_data - days(repeat_window_days),
+         repeat_same     = !is.na(next_same) &
+                           as.numeric(difftime(next_same, created, units = "days")) <= repeat_window_days)
+
+shrink <- function(x, n, team_value, k) (coalesce(x, 0) * n + team_value * k) / (n + k)
+
+agent_metrics_from <- function(d) {
+  d |>
+    group_by(team) |>
+    mutate(team_handle_s = median(handle_s, na.rm = TRUE)) |>
+    group_by(team, agent) |>
+    summarise(answered        = n(),
+              qa_n            = sum(!is.na(qa)),
+              qa_sum          = sum(qa, na.rm = TRUE),
+              replies         = sum(survey_replied),
+              satisfied_n     = sum(satisfied, na.rm = TRUE),
+              offered         = sum(survey_offered),
+              repeat_n        = sum(repeat_eligible),
+              repeats         = sum(repeat_same & repeat_eligible),
+              median_handle_s = median(handle_s, na.rm = TRUE),
+              team_handle_s   = first(team_handle_s),
+              .groups = "drop") |>
+    group_by(team) |>
+    mutate(team_qa     = sum(qa_sum) / sum(qa_n),
+           team_sat    = sum(satisfied_n) / sum(replies),
+           team_offer  = sum(offered) / sum(answered),
+           team_repeat = sum(repeats) / sum(repeat_n)) |>
+    ungroup() |>
+    mutate(qa_raw     = qa_sum / qa_n,
+           sat_raw    = satisfied_n / replies,
+           offer_raw  = offered / answered,
+           repeat_raw = repeats / repeat_n,
+           qa_s       = shrink(qa_raw,     qa_n,     team_qa,     prior_n),
+           sat_s      = shrink(sat_raw,    replies,  team_sat,    prior_n),
+           offer_s    = shrink(offer_raw,  answered, team_offer,  prior_n),
+           repeat_s   = shrink(repeat_raw, repeat_n, team_repeat, prior_n),
+           handle_vs_team = median_handle_s / team_handle_s)   # every ticket; not shrunk
+}
+
+agent_metrics <- agent_metrics_from(agent_tix)
+
+shown <- function(raw, shrunk, n, fmt) {
+  if_else(n == 0, sprintf("- to %s (n=0)", fmt(shrunk)),
+          sprintf("%s to %s (n=%d)", fmt(raw), fmt(shrunk), n))
+}
+two_dp <- function(x) sprintf("%.2f", x)
+
+agent_metrics |>
+  arrange(team, agent) |>
+  transmute(Agent = agent, Team = team,
+            `QA Mean`                       = shown(qa_raw, qa_s, qa_n, two_dp),
+            `Satisfied Share`               = shown(sat_raw, sat_s, replies, pct),
+            `Survey Offer Rate`             = shown(offer_raw, offer_s, answered, pct),
+            `Same-Issue Repeat within 7 Days` = shown(repeat_raw, repeat_s, repeat_n, pct),
+            `Handling Time vs. Team`        = sprintf("%.2f (n=%d)", handle_vs_team, answered)) |>
+  kable(caption = "Agent Metrics and Sample Sizes (Raw Value to Shrunk Value)",
+        align = c("l", "l", rep("c", 5)))
+```
+
+## Tiers and Rank Stability
+
+```{r}
+#| label: tiers
+#| column: page
+# Ranks the 12 agents on the shrunk metrics under several weight sets, then checks how
+# much the ranks move: shrunk vs. raw values, across weight sets, and across 500
+# bootstrap resamples of each agent's tickets. Tiers are thirds of the ranking.
+# Edit or add weight sets. Use a negative weight where lower is better.
+weight_sets <- list(
+  `Equal`               = c(qa_s = 1,   sat_s = 1,   offer_s = 1, repeat_s = -1, handle_vs_team = -1),
+  `Every-Ticket Heavy`  = c(qa_s = 0.5, sat_s = 0.5, offer_s = 1, repeat_s = -2, handle_vs_team = -1),
+  `Survey and QA Heavy` = c(qa_s = 2,   sat_s = 2,   offer_s = 1, repeat_s = -1, handle_vs_team = -0.5))
+
+# TRUE compares each agent with their own team; FALSE pools all 12
+standardise_within_team <- TRUE
+
+tier_scenario <- "Equal"   # the weight set that sets the tiers and the bootstrap
+tier_size     <- 4         # agents per tier: top, middle, needs support
+n_boot        <- 500
+
+rank_agents <- function(m, w) {
+  zs <- function(x) if (sd(x) > 0) (x - mean(x)) / sd(x) else x * 0
+  m |>
+    group_by(grp = if (standardise_within_team) team else "All") |>
+    mutate(across(all_of(names(w)), zs, .names = "z_{.col}")) |>
+    ungroup() |>
+    mutate(score = as.numeric(as.matrix(pick(all_of(paste0("z_", names(w))))) %*% w),
+           rank  = min_rank(desc(score))) |>
+    select(agent, rank)
+}
+tier_of <- function(r) cut(r, c(0, tier_size, 12 - tier_size, 12),
+                           labels = c("Top", "Mid", "Needs Support"))
+
+main_w <- weight_sets[[tier_scenario]]
+
+# Same weights on raw (unshrunk) values; agents with no replies count as average
+raw_metrics <- agent_metrics |>
+  mutate(qa_s = coalesce(qa_raw, team_qa), sat_s = coalesce(sat_raw, team_sat),
+         offer_s = offer_raw, repeat_s = coalesce(repeat_raw, team_repeat))
+
+by_weights <- imap(weight_sets, \(w, nm) rank_agents(agent_metrics, w) |> rename(!!nm := rank)) |>
+  reduce(left_join, by = "agent")
+
+set.seed(2024)
+boot_ranks <- map_dfr(seq_len(n_boot), \(b) {
+  agent_tix |>
+    group_by(agent) |>
+    slice_sample(prop = 1, replace = TRUE) |>
+    ungroup() |>
+    agent_metrics_from() |>
+    rank_agents(main_w)
+})
+
+tiers <- rank_agents(agent_metrics, main_w) |>
+  left_join(rank_agents(raw_metrics, main_w) |> rename(raw_rank = rank), by = "agent") |>
+  left_join(boot_ranks |>
+              group_by(agent) |>
+              summarise(boot_lo = quantile(rank, 0.1, type = 1), boot_hi = quantile(rank, 0.9, type = 1),
+                        boot_median = median(rank),
+                        same_tier = NA_real_, .groups = "drop"),
+            by = "agent") |>
+  mutate(tier = tier_of(rank)) |>
+  left_join(select(agent_metrics, agent, team), by = "agent")
+
+tiers$same_tier <- map2_dbl(tiers$agent, as.character(tiers$tier), \(a, t)
+  mean(as.character(tier_of(boot_ranks$rank[boot_ranks$agent == a])) == t))
+
+tier_table <- tiers |>
+  left_join(by_weights, by = "agent") |>
+  arrange(rank) |>
+  transmute(Rank = rank, Agent = str_replace_all(agent, " ", "&nbsp;"), Team = team,
+            Tier = str_replace_all(tier, " ", "&nbsp;"),
+            `Raw Rank` = raw_rank,
+            across(all_of(setdiff(names(weight_sets), tier_scenario)), .names = "Rank: {.col}"),
+            `Bootstrap Range (10th-90th)` = sprintf("%d-%d", as.integer(boot_lo), as.integer(boot_hi)),
+            `Resamples in Same Tier` = pct(same_tier))
+tier_table |>
+  kable(caption = paste0("Agent Tiers and Rank Stability (", tier_scenario, " Weights)"),
+        align = c("c", "l", "l", "l", rep("c", ncol(tier_table) - 4)))
+
+tibble(`Rank Correlation, Raw vs. Shrunk` = round(cor(tiers$rank, tiers$raw_rank, method = "spearman"), 2),
+       `Median Rank Move across Weight Sets` = median(apply(as.matrix(select(by_weights, -agent)), 1,
+                                                            \(r) max(r) - min(r))),
+       `Agents Staying in Their Tier in 80%+ of Resamples` = sum(tiers$same_tier >= 0.8)) |>
+  kable(caption = "Rank Stability Summary", align = "c")
+```
+
+```{r}
+#| label: tiers-chart
+#| fig-height: 5
+tier_cols <- c(Top = "#257de0", Mid = "#a6a6a6", `Needs Support` = "#f47230")
+
+ggplot(tiers, aes(rank, fct_reorder(agent, -rank))) +
+  geom_errorbarh(aes(xmin = boot_lo, xmax = boot_hi), height = 0.25, colour = "#9c9c9c") +
+  geom_point(aes(colour = tier), size = 2.8) +
+  geom_vline(xintercept = c(tier_size, 12 - tier_size) + 0.5, linetype = "dashed", colour = "#c4c4c4") +
+  scale_x_continuous(breaks = 1:12) +
+  scale_colour_manual(values = tier_cols) +
+  coord_cartesian(xlim = c(1, 12)) +
+  labs(title = "Agent Rank with Bootstrap Range (1 = Best)",
+       subtitle = "Dot = rank on all tickets; line = middle 80% of 500 resamples; dashed lines = tier cut-offs",
+       x = "Rank", y = NULL, colour = NULL,
+       caption = paste0(tier_scenario, " weights on shrunk metrics (prior strength = ", prior_n, " replies or tickets).\n",
+                        if (standardise_within_team) "Each metric is compared within the agent's team."
+                        else "Each metric is compared across all 12 agents."))
+```
+
+# 4. Feedback Email
+
+*I have decided to respond to Kate, specifically her ndn360 call. Kate's actions during the call perfectly model the feedback examples in the standards. This assumes the dates listed are treated as contemporaneous. Because the company’s values aren't listed, I will use the hiring company’s values of Customer Centric and Ownership.*
+
+## Email to Kate
+
+> *Dear Kate,*
+>
+> *I was very impressed with how you handled the overbooking call you received on Oct 10th at 8:07 PM PT. That was the account’s second overbooking call that day, which made your initiative and quick thinking even more impactful.*
+>
+> *Proactively finding a spot for the customer’s guests on Google Maps led to a better outcome for our customer and the guests. Furthermore, adjusting the sensitivity setting, as this account had recently experienced several overbookings, showed that you saw the whole picture. You fixed the immediate issue, alleviating it for our customer and their guests, while preemptively working to prevent it from recurring.*
+>
+> *Finally, following up with the customer by email and detailing all the steps you took was the perfect way to end the call.*
+>
+> *I would like you to help author a service-recovery cheat sheet, or quick reference guide, that all of our agents can use in tough situations. Please continue to embody the Ownership and Customer Centric values you displayed so well on this call.*
+>
+> *Many thanks,*\
+> *Peter*
+
+# Assumptions and Data Notes
+
+| Assumption | Why | Effect on the Analysis |
+|------------------------------|------------------------------|----------------------------------------|
+| Times are Pacific clock time, read from the original Date text. | All 500 dates are labeled "PST" (though the period falls in daylight time), and restaurants' own time zones aren't given. | Hour-of-day and day-of-week results are in Pacific time, not each restaurant's local time. |
+| The data covers one month: Sep 15 to Oct 15, 2024. | It is the whole dataset. | Recurrence, the 14-day trigger and the monthly sizing rest on one month; seasonality can't be seen. |
+| Overbooking/Double-Booking, Missing/Incorrect Reservations and Waitlist Management Glitch form one "Reservation Group." | They have the same operational effect and undermine the core value proposition. | 160 answered tickets (44%) on 52 of 56 accounts; the types are also shown on their own. |
+| Ticket type is the agent's label; unanswered calls are their own category. | Abandoned calls carry no ticket type. | Mislabeled tickets would shift type counts. |
+| A run of unanswered calls is about the same issue as the account's next answered contact. | Unanswered calls carry no type. | 31 of 80 runs (39%) are linked to the Reservation Group; the true share is unknown. |
+| An hour in which a team connected no calls all month had no one staffed. | There is no staffing or schedule data. | 60 of 136 abandoned calls (44%) fall in these coverage gaps. |
+| The gap in abandoned-call wait times reflects a routing or cutoff rule. | No connected call waited over 20 seconds; abandons waited 20 seconds or less (48) or 90 to 209 seconds (88), with none in between. | Short and long abandons are treated as two different problems; the rule itself isn't documented. |
+| CSAT uses survey replies only; "Offered" with no reply and "Not Offered" are left out. | Only replies show satisfaction, and how surveys are offered is unknown. | 176 replies on 364 answered tickets; offer and non-response bias may skew satisfied shares. |
+| QA 3 is neutral. | It is the middle of the 1 to 5 scale. | Left out when counting tickets where QA and CSAT disagree (43% of the rest). |
+| QA scores represent each agent's work. | 235 of 364 answered tickets (65%) are scored, and how they were chosen is unknown. | QA means rest on 8 to 29 scores per agent. |
+| Audit trigger: a second Reservation Group ticket on the same account within 14 days. | 75% of repeat gaps are 9 days or less, and 90% are 12.9 days or less. | 43 accounts flagged and 60 later group tickets (7 days: 36 accounts; 30 days: 46). |
+| The audit prevents 30%, 45% or 60% of the tickets after a trigger. | Kate's ndn360 fix (no group tickets in the 5 days after) is the only example; there is no before-and-after data. | 18, 27 or 36 fewer tickets a month (about 2 to 4 agent-hours); a judgment range, not a measured effect. |
+| A follow-up within 48 hours is an acceptable fallback. | An audit on the spot may not fit busy hours. | Tickets after the audit fall from 60 to 53. |
+| The trigger isn't scaled to restaurant size. | The data has no seat-count or size field. | A 40-seat and a 200-seat restaurant get the same trigger. |
+| Changing settings and adding an SOP don't change the product. | The logs show sensitivity is already an account setting. | The recommendation stays within the case's no-product-change rule. |
+| Small samples are pulled toward the team value (prior strength of 10 replies or tickets). | Billing agents have only 6 to 7 survey replies each. | Raw and adjusted ranks correlate at 0.99. |
+| Agents are compared within their own team on five equally weighted metrics. | Billing (4 agents) and Support (8) handle different work. | Ranks move a median of 1.5 places across three weight sets. |
+| Same-issue repeat: same account and ticket type back within 7 days. | Tickets in the last 7 days of data can't show a repeat, so they are left out. | 9 to 34 eligible tickets per agent. |
+| Tiers (thirds of the ranking) describe the order better than exact ranks. | 500 resamples of each agent's tickets show how much ranks move. | Only the ends are clear: Kate (89%) and Haley (78%) stay Top; David (79%) and Nina (71%) stay Needs Support. |
+| The provided calls and emails may not be typical. | At most two per agent against 21 to 56 assigned tickets, and how they were chosen is unknown. | They illustrate the ranking and the email but don't set them. |
+| Call audio is AI text-to-speech, transcribed automatically. | The case study says the calls were "recorded" with an AI text-to-speech program. | Tone isn't judged, and transcripts may have small wording errors. |
+| Kate sent the follow-up email she promised at the end of the ndn360 call. | She promises it at the end of the call, and given everything else she did on it, following through is reasonable to expect. The email itself isn't among the case files. | The feedback email praises the follow-up as done. |
+| Dates are treated as contemporaneous. | The case asks for the email "as if you were sending that email to them right now." | The feedback counts as timely. |
+| The hiring company's values (Customer Centric, Ownership) stand in for the company's own. | The company's values aren't given. | The email ties Kate's actions to the hiring company's values. |
